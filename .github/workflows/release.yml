@@ -84,41 +84,8 @@ jobs:
           git push origin "${TAG}" --force
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-  build-tarball:
-    name: Build Linux Tarball (Nix)
-    needs: prepare
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-
-    steps:
-      - name: Checkout release commit
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.commit_sha }}
-
-      - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@v16
-
-      - name: Set up Magic Nix Cache
-        uses: DeterminateSystems/magic-nix-cache-action@v9
-
-      - name: Build cm-rs with Nix
-        run: |
-          nix build .#cm-rs-src --print-build-logs
-
-      - name: Package release tarball
-        run: |
-          scripts/package-release.sh "${{ needs.prepare.outputs.tag }}" dist
-
-      - name: Upload tarball artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-tarball
-          path: dist/*.tar.gz
-          retention-days: 7
-
-  build-appimage:
-    name: Build Linux AppImage (Ubuntu 22.04)
+  build-linux:
+    name: Build Linux AppImage and Tarball (Ubuntu 22.04)
     needs: prepare
     runs-on: ubuntu-22.04
     timeout-minutes: 45
@@ -198,10 +165,24 @@ jobs:
             "$PWD/cef-runtime" \
             dist
 
-      - name: Smoke-test AppImage
+      - name: Package release tarball
         run: |
-          APPIMAGE="dist/cm-rs-${{ needs.prepare.outputs.tag }}-x86_64.AppImage"
+          scripts/package-release.sh \
+            "${{ needs.prepare.outputs.tag }}" \
+            target/release/cm-rs \
+            "$PWD/cef-runtime" \
+            dist
+
+      - name: Smoke-test AppImage and tarball
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          APPIMAGE="dist/cm-rs-${TAG}-x86_64.AppImage"
           APPIMAGE_EXTRACT_AND_RUN=1 "./${APPIMAGE}" --help
+
+          TARDIR="$(mktemp -d)"
+          tar -xzf "dist/cm-rs-${TAG}-linux-x86_64.tar.gz" -C "$TARDIR"
+          "${TARDIR}/cm-rs-${TAG}-linux-x86_64/cm-rs" --help
+          rm -rf "$TARDIR"
 
       - name: Upload AppImage artifact
         uses: actions/upload-artifact@v4
@@ -210,9 +191,16 @@ jobs:
           path: dist/*.AppImage
           retention-days: 7
 
+      - name: Upload tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-tarball
+          path: dist/*.tar.gz
+          retention-days: 7
+
   build-arch:
     name: Build Arch Linux Package
-    needs: [prepare, build-appimage]
+    needs: [prepare, build-linux]
     runs-on: ubuntu-latest
     container:
       image: archlinux:base-devel
@@ -277,7 +265,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release and Pin Packaging
-    needs: [prepare, build-tarball, build-appimage, build-arch]
+    needs: [prepare, build-linux, build-arch]
     runs-on: ubuntu-latest
 
     steps:

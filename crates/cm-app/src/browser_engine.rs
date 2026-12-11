@@ -25,6 +25,9 @@ static NEXT_PUMP_DELAY_MS: AtomicI64 = AtomicI64::new(16);
 /// Global flag marking whether CEF has been initialized.
 static CEF_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
+/// Reason why CEF initialization failed, surfaced in the Mod Browser tab.
+static CEF_INIT_ERROR: OnceLock<String> = OnceLock::new();
+
 /// Global registry of active browsers and engine controllers for graceful shutdown.
 static ENGINE_REGISTRY: OnceLock<Mutex<Vec<Arc<EngineInner>>>> = OnceLock::new();
 
@@ -111,13 +114,101 @@ wrap_browser_process_handler! {
 /// Global Browser Runtime owner.
 pub struct BrowserRuntime;
 
+/// Probes whether unprivileged user namespaces (required by Chromium's Linux
+/// sandbox) can be created and used by this process. Must run before threads
+/// or CEF start; otherwise Chromium aborts the whole process with SIGTRAP on
+/// systems like Ubuntu 24.04 where AppArmor blocks unprivileged userns.
+#[cfg(target_os = "linux")]
+fn ensure_userns_sandbox_available() -> Result<()> {
+    // SAFETY: Called single-threaded during early startup before GPUI/CEF init.
+    // The child only invokes async-signal-safe syscalls and `_exit`.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(anyhow!(
+            "Cannot probe Chromium sandbox support (fork failed: {})",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if pid == 0 {
+        let rc = unsafe { libc::unshare(libc::CLONE_NEWUSER) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(1);
+            unsafe { libc::_exit(err.clamp(1, 125)) };
+        }
+        // Ubuntu 24.04's AppArmor restriction can allow CLONE_NEWUSER but strip
+        // capabilities inside the new userns, causing Chromium's namespace setup
+        // to fail immediately afterward. Verify nested namespace creation too.
+        let rc = unsafe { libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWPID) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(1);
+            unsafe { libc::_exit(err.clamp(1, 125)) };
+        }
+        unsafe { libc::_exit(0) };
+    }
+
+    let mut status: libc::c_int = 0;
+    loop {
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if waited < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(anyhow!("Cannot wait for sandbox probe child: {err}"));
+        }
+        break;
+    }
+
+    if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+        return Ok(());
+    }
+
+    let apparmor_restricted = std::fs::read_to_string(
+        "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+    )
+    .ok()
+    .is_some_and(|s| s.trim() == "1");
+
+    if apparmor_restricted {
+        return Err(anyhow!(
+            "Chromium sandbox blocked by AppArmor (kernel.apparmor_restrict_unprivileged_userns=1). \
+             Add an AppArmor profile granting `userns,` to cm-rs or allow unprivileged user \
+             namespaces to use the embedded Mod Browser."
+        ));
+    }
+
+    let detail = if libc::WIFEXITED(status) {
+        let code = libc::WEXITSTATUS(status);
+        format!("{}", std::io::Error::from_raw_os_error(code))
+    } else if libc::WIFSIGNALED(status) {
+        format!("terminated by signal {}", libc::WTERMSIG(status))
+    } else {
+        "probe exited abnormally".to_owned()
+    };
+
+    Err(anyhow!(
+        "Chromium sandbox unavailable: unprivileged user namespaces are blocked ({detail})."
+    ))
+}
+
 impl BrowserRuntime {
     /// Initializes CEF runtime once globally.
     pub fn initialize() -> Result<Self> {
+        let result = Self::initialize_inner();
+        if let Err(ref err) = result {
+            let _ = CEF_INIT_ERROR.set(format!("{err:#}"));
+        }
+        result
+    }
+
+    fn initialize_inner() -> Result<Self> {
         cef::api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
         if CEF_INITIALIZED.load(Ordering::SeqCst) {
             return Ok(BrowserRuntime);
         }
+
+        #[cfg(target_os = "linux")]
+        ensure_userns_sandbox_available()?;
 
         let runtime_path = std::env::var("CM_RS_CEF_PATH")
             .or_else(|_| std::env::var("CEF_PATH"))
@@ -665,6 +756,9 @@ impl BrowserEngine {
     /// Creates a new offscreen browser pointing to `url`.
     pub fn new(url: &str) -> Result<Self> {
         if !CEF_INITIALIZED.load(Ordering::SeqCst) {
+            if let Some(reason) = CEF_INIT_ERROR.get() {
+                return Err(anyhow!("{reason}"));
+            }
             return Err(anyhow!("Browser runtime is not initialized"));
         }
 
