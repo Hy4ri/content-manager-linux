@@ -20,3 +20,6 @@ cef = "=151.3.0"
 cef-dll-sys = "=151.3.0"
 dirs.workspace = true
 image = { version = "0.25", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

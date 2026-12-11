@@ -44,6 +44,8 @@ chmod +x cm-rs-v*-x86_64.AppImage
 ./cm-rs-v*-x86_64.AppImage
 ```
 
+> **Ubuntu 24.04+:** FUSE2 is not installed by default. Either install it (`sudo apt install libfuse2t64`), run with `--appimage-extract-and-run`, or use the portable tarball below. If Ubuntu's AppArmor user-namespace restriction blocks the Chromium sandbox, `cm-rs` still opens normally and only disables the embedded Mod Browser until an AppArmor profile grants `userns,`.
+
 ### 2. Arch Linux (`pacman` / `PKGBUILD`)
 Download `cm-rs-bin-*-x86_64.pkg.tar.zst` from [GitHub Releases](https://github.com/Hy4ri/content-manager-linux/releases/latest) and install with `pacman`:
 
