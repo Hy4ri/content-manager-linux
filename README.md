@@ -99,7 +99,7 @@ sudo dnf install gcc gcc-c++ cmake ninja-build pkgconf libxkbcommon-x11-devel \
     vulkan-loader-devel openssl-devel libzstd-devel
 ```
 
-Build with Rust (1.85+):
+Build with Rust (1.100+):
 ```sh
 cargo build --release -p cm-app
 ./target/release/cm-rs
