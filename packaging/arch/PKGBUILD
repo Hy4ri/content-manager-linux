@@ -1,7 +1,7 @@
 # Maintainer: Mohammad Khair Hyari <https://github.com/Hy4ri>
 pkgname=cm-rs-bin
-pkgver=4.0.2
-_tag="v4.0.2"
+pkgver=4.1.0
+_tag="v4.1.0"
 pkgrel=1
 pkgdesc="Native Content Manager for Assetto Corsa on Linux, written in Rust with GPUI"
 arch=('x86_64')
@@ -52,7 +52,7 @@ noextract=(
   "cm-rs-${_tag}-LICENSE"
 )
 sha256sums=(
-  'bb94bea6fa15903b539e155e636c1c7699800941446f55e1de122941ad44e613'
+  'f4c67c456824ab87e5277a9a03feeb8d622b42bc8ac9dfdbb3839ccf0f689105'
   '7f584c6a48654b1496df4c5133e9c9e30759134d549f1c9e3df03f2b05e34fa1'
 )
 
