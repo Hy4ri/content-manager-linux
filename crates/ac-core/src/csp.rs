@@ -666,6 +666,16 @@ pub fn installed(ac_root: &Path) -> bool {
     config_dir(ac_root).join("data_manifest.ini").is_file()
 }
 
+/// CSP's version string (`[VERSION] SHADERS_PATCH`), e.g. `0.2.11`.
+pub fn installed_version(ac_root: &Path) -> Option<String> {
+    IniFile::load_or_default(&config_dir(ac_root).join("data_manifest.ini"))
+        .ok()?
+        .get("VERSION", "SHADERS_PATCH")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 /// CSP's build number (`[VERSION] SHADERS_PATCH_BUILD`), which servers compare against.
 pub fn installed_build(ac_root: &Path) -> Option<u32> {
     IniFile::load_or_default(&config_dir(ac_root).join("data_manifest.ini"))
