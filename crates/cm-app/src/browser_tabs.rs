@@ -150,6 +150,10 @@ impl BrowserTabs {
         cx.notify();
     }
 
+    pub fn open_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_tab(url, window, cx);
+    }
+
     fn add_tab(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.push_tab(url, window, cx);
         self.selected = self.tabs.len() - 1;

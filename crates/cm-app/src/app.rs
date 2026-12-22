@@ -26,7 +26,7 @@ use crate::browser_view::PreviewDownload;
 use crate::content_sort::{CarSort, TrackSort};
 use crate::events_view::{EventsView, Running};
 use crate::csp_view::CspView;
-use crate::online_view::{Installed, LaunchConfig, OnlineView, Source as OnlineSource};
+use crate::online_view::{Installed, LaunchConfig, OnlineView, OpenBrowser, Source as OnlineSource};
 use crate::replays_view::{ReplayLaunchConfig, ReplaysView, Source as ReplaysSource};
 use crate::setups_view::SetupsView;
 use crate::mods_view::{ModsChanged, ModsNavigate, ModsTarget, ModsView};
@@ -2191,7 +2191,7 @@ impl CmApp {
         }
     }
 
-    fn ensure_online(&mut self, source: OnlineSource, cx: &mut Context<Self>) {
+    fn ensure_online(&mut self, source: OnlineSource, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.ac_root.clone() else { return };
         if self.online.as_ref().is_some_and(|v| v.read(cx).root != root) && !self.game_running {
             self.online = None;
@@ -2213,6 +2213,19 @@ impl CmApp {
                 cx.subscribe(&view, |this, _, event: &Running, cx| {
                     this.game_running = event.0;
                     if let Some(events) = &this.events { events.update(cx, |v, cx| v.set_running(event.0, cx)); }
+                    cx.notify();
+                })
+                .detach();
+                cx.subscribe_in(&view, window, |this, _, event: &OpenBrowser, window, cx| {
+                    let url = event.0.clone();
+                    this.ensure_browser(window, cx);
+                    if let Some(browser) = &this.browser {
+                        browser.update(cx, |b, cx| {
+                            b.open_url(&url, window, cx);
+                            b.set_active(true, cx);
+                        });
+                    }
+                    this.page = Page::Browser;
                     cx.notify();
                 })
                 .detach();
@@ -2533,7 +2546,7 @@ impl CmApp {
             self.ensure_csp(cx);
         }
         if let Some(source) = online_source(page) {
-            self.ensure_online(source, cx);
+            self.ensure_online(source, window, cx);
         }
         if let Some(source) = replays_source(page) {
             self.ensure_replays(source, cx);

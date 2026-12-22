@@ -105,12 +105,19 @@ pub struct Server {
     pub country: String,
     pub country_code: String,
     pub powered_by: Option<String>,
+    /// True when the lobby entry flags extra/extended server metadata.
+    pub extra: bool,
 }
 
 impl Server {
     /// `ip:http_port`, which is also how favourites are stored.
     pub fn address(&self) -> String {
         format!("{}:{}", self.ip, self.http_port)
+    }
+
+    /// True when the server advertises extended info (`ℹ<port>` suffix or AssettoServer).
+    pub fn has_extended_info(&self) -> bool {
+        self.details_port.is_some() || self.powered_by.is_some() || self.extra
     }
 
     /// Where `/api/details` lives: the `ℹ<port>` port, else the HTTP port (AssettoServer).
@@ -228,6 +235,7 @@ fn parse_server(v: &Value, fallback_ip: Option<&str>, fetched: Instant) -> Optio
         country: country_part(0),
         country_code: country_part(1),
         powered_by: v["poweredBy"].as_str().map(str::to_owned),
+        extra: v["extra"].as_bool().unwrap_or(false),
         ip,
     })
 }
@@ -391,8 +399,14 @@ pub struct Details {
     pub ambient_c: Option<f64>,
     pub road_c: Option<f64>,
     pub grip: Option<f64>,
+    pub grip_transfer: Option<f64>,
+    pub frequency_hz: Option<i64>,
     pub weather: Option<String>,
     pub city: Option<String>,
+    /// Optional direct download URL for the track from `/api/details` (`content.track.url`).
+    pub track_url: Option<String>,
+    /// Optional direct download URLs for cars from `/api/details` (`content.cars.<id>.url`).
+    pub car_urls: HashMap<String, String>,
 }
 
 pub fn details(ip: &str, port: u16, steam_id: &str) -> Result<Details> {
@@ -402,6 +416,25 @@ pub fn details(ip: &str, port: u16, steam_id: &str) -> Result<Details> {
     }
     let v: Value = serde_json::from_str(&body).context("the server's details aren't JSON")?;
     let text = |k: &str| v[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let track_url = v["content"]["track"]["url"]
+        .as_str()
+        .map(str::trim)
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .map(str::to_owned);
+    let car_urls = v["content"]["cars"]
+        .as_object()
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(id, info)| {
+                    let u = info["url"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))?;
+                    Some((id.clone(), u.to_owned()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(Details {
         features: v["features"]
             .as_array()
@@ -411,9 +444,114 @@ pub fn details(ip: &str, port: u16, steam_id: &str) -> Result<Details> {
         ambient_c: v["ambientTemperature"].as_f64(),
         road_c: v["roadTemperature"].as_f64(),
         grip: v["grip"].as_f64(),
+        grip_transfer: v["gripTransfer"].as_f64(),
+        frequency_hz: int(&v["frequency"]).filter(|&f| f > 0),
         weather: text("currentWeatherId"),
         city: text("city"),
+        track_url,
+        car_urls,
     })
+}
+
+/// Result of booking a slot on a non-pickup server (`/SUB|...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BookingResult {
+    /// Booked successfully; seconds remaining before the booking session ends.
+    Booked(u64),
+    IllegalCar,
+    IncorrectPassword,
+    Closed,
+    Blacklisted,
+    ServerFull,
+    Other(String),
+}
+
+impl BookingResult {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Booked(secs) if *secs >= 60 => format!("Booked! Session starts in {} min.", secs.div_ceil(60)),
+            Self::Booked(secs) => format!("Booked! Session starts in {secs} s."),
+            Self::IllegalCar => "This server doesn't allow the selected car.".into(),
+            Self::IncorrectPassword => "Wrong password.".into(),
+            Self::Closed => "Booking is closed right now.".into(),
+            Self::Blacklisted => "You are blacklisted on this server.".into(),
+            Self::ServerFull => "The server is full.".into(),
+            Self::Other(msg) => format!("Booking failed: {msg}"),
+        }
+    }
+}
+
+/// Percent-encodes a string for URL paths/queries (leaves RFC 3986 unreserved bytes intact).
+pub fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Builds a Mod Browser search URL for a missing car or track (AssettoWorld).
+pub fn mod_search_url(kind: &str, query: &str) -> String {
+    let cleaned = query
+        .trim()
+        .strip_prefix("ks_")
+        .unwrap_or(query.trim())
+        .replace(['_', '-'], " ");
+    format!("https://www.assettoworld.com/{kind}?q={}", percent_encode(&cleaned))
+}
+
+/// Books a slot on a Kunos booking server (`http://{ip}:{http_port}/SUB|...`).
+/// Argument order mirrors Content Manager (`KunosApiProvider.TryToBookAsync`).
+#[allow(clippy::too_many_arguments)]
+pub fn book(
+    ip: &str,
+    http_port: u16,
+    car_id: &str,
+    skin_id: &str,
+    driver_name: &str,
+    team_name: &str,
+    steam_id: &str,
+    password: &str,
+) -> Result<BookingResult> {
+    let args = [car_id, skin_id, driver_name, team_name, steam_id, password]
+        .into_iter()
+        .map(percent_encode)
+        .collect::<Vec<_>>()
+        .join("%7C");
+    let body = get_text(&format!("http://{ip}:{http_port}/SUB%7C{args}"), SERVER_TIMEOUT, SERVER_LIMIT)?;
+    let trimmed = body.trim();
+    let mut parts = trimmed.splitn(2, ',');
+    let code = parts.next().unwrap_or("").trim();
+    Ok(match code {
+        "OK" => {
+            let secs = parts
+                .next()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .map(|s| s.max(0.) as u64)
+                .unwrap_or(0);
+            BookingResult::Booked(secs)
+        }
+        "ILLEGAL CAR" => BookingResult::IllegalCar,
+        "INCORRECT PASSWORD" => BookingResult::IncorrectPassword,
+        "CLOSED" => BookingResult::Closed,
+        "BLACKLISTED" => BookingResult::Blacklisted,
+        "SERVER FULL" => BookingResult::ServerFull,
+        _ => BookingResult::Other(trimmed.to_owned()),
+    })
+}
+
+/// Cancels an active booking on a Kunos booking server (`http://{ip}:{http_port}/UNSUB|<guid>`).
+pub fn unbook(ip: &str, http_port: u16, steam_id: &str) -> Result<()> {
+    let _ = get_text(
+        &format!("http://{ip}:{http_port}/UNSUB%7C{}", percent_encode(steam_id)),
+        Duration::from_secs(30),
+        SERVER_LIMIT,
+    )?;
+    Ok(())
 }
 
 /// Drops `[b]`, `[/size]`, `[color=#fff]`-style tags from a server description.
