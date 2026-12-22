@@ -50,6 +50,7 @@
           # LD_LIBRARY_PATH for the installed binary.
           runtimeLibs = with pkgs; [
             vulkan-loader
+            libglvnd
             wayland
             libxkbcommon
             libx11
@@ -87,7 +88,13 @@
               ];
             };
 
-            cargoLock.lockFile = ./Cargo.lock;
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+              outputHashes = {
+                "calloop-0.14.3" = "sha256-5lWGGm6Wehf3RNFnhll0hMlUCXeVFHeoyHN4pbMS9zQ=";
+                "khronos-egl-6.0.0" = "sha256-VeDtEMFI7C9b5INaIIVI3AO9akPxXiE11TiM3Gw/knU=";
+              };
+            };
             CEF_PATH = "${cef-runtime}";
             cargoBuildFlags = [
               "-p"
@@ -117,6 +124,7 @@
               libxcb
               libx11
               vulkan-loader
+              libglvnd
               openssl
               zstd
             ];
@@ -224,6 +232,7 @@
               with pkgs;
               [
                 vulkan-loader
+                libglvnd
                 wayland
                 libxkbcommon
                 libx11

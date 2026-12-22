@@ -60,7 +60,9 @@ fn main() {
             .detach();
         }
         text_input::bind_keys(cx);
-        cx.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
+        cx.bind_keys([
+            KeyBinding::load("secondary-q", Box::new(Quit), None, false, None, cx).unwrap(),
+        ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
