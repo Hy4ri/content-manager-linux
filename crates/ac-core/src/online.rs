@@ -36,6 +36,8 @@ const SERVER_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Most recent servers kept in `online.toml`.
 const RECENT_MAX: usize = 20;
+/// Most recent lobby search queries kept in `online.toml`.
+const RECENT_QUERIES_MAX: usize = 8;
 
 // ---------- server list ----------
 
@@ -939,13 +941,84 @@ pub struct Saved {
     pub name: String,
 }
 
-/// Favourite and recently joined servers, kept in `online.toml` next to the settings.
+/// Saved lobby filter chips and recent search queries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedFilters {
+    pub installed: bool,
+    pub players: bool,
+    pub free: bool,
+    pub open: bool,
+    pub pickup: bool,
+    pub extended: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_queries: Vec<String>,
+}
+
+impl Default for SavedFilters {
+    fn default() -> Self {
+        Self {
+            installed: true,
+            players: false,
+            free: false,
+            open: false,
+            pickup: false,
+            extended: false,
+            recent_queries: Vec::new(),
+        }
+    }
+}
+
+impl SavedFilters {
+    pub fn as_array(&self) -> [bool; 6] {
+        [
+            self.installed,
+            self.players,
+            self.free,
+            self.open,
+            self.pickup,
+            self.extended,
+        ]
+    }
+
+    pub fn set_array(&mut self, arr: [bool; 6]) {
+        self.installed = arr[0];
+        self.players = arr[1];
+        self.free = arr[2];
+        self.open = arr[3];
+        self.pickup = arr[4];
+        self.extended = arr[5];
+    }
+
+    pub fn push_query(&mut self, query: &str) {
+        let q = query.trim();
+        if q.is_empty() {
+            return;
+        }
+        self.recent_queries.retain(|existing| !existing.eq_ignore_ascii_case(q));
+        self.recent_queries.insert(0, q.to_owned());
+        self.recent_queries.truncate(RECENT_QUERIES_MAX);
+    }
+
+    pub fn remove_query(&mut self, query: &str) {
+        self.recent_queries.retain(|existing| !existing.eq_ignore_ascii_case(query));
+    }
+}
+
+/// Favourite and recently joined servers, remembered nicknames, and lobby filters,
+/// kept in `online.toml` next to the settings.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Store {
     #[serde(default)]
     pub favourites: Vec<Saved>,
     #[serde(default)]
     pub recent: Vec<Saved>,
+    /// User-assigned nicknames keyed by server address (`host:http_port`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub nicknames: HashMap<String, String>,
+    /// Remembered lobby filter chips and recent search queries.
+    #[serde(default)]
+    pub filters: SavedFilters,
 }
 
 pub fn store_path() -> Option<PathBuf> {
@@ -996,5 +1069,22 @@ impl Store {
         self.recent.retain(|s| s.address != address);
         self.recent.insert(0, Saved { address: address.to_owned(), name: name.to_owned() });
         self.recent.truncate(RECENT_MAX);
+    }
+
+    pub fn nickname(&self, address: &str) -> Option<&str> {
+        self.nicknames.get(address).map(String::as_str).filter(|s| !s.is_empty())
+    }
+
+    /// Sets or clears the remembered nickname for `address`. Returns `true` if changed.
+    pub fn set_nickname(&mut self, address: &str, nickname: &str) -> bool {
+        let trimmed = nickname.trim();
+        if trimmed.is_empty() {
+            self.nicknames.remove(address).is_some()
+        } else if self.nicknames.get(address).map(String::as_str) == Some(trimmed) {
+            false
+        } else {
+            self.nicknames.insert(address.to_owned(), trimmed.to_owned());
+            true
+        }
     }
 }

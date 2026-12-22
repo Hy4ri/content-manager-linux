@@ -26,7 +26,7 @@ use crate::browser_view::PreviewDownload;
 use crate::content_sort::{CarSort, TrackSort};
 use crate::events_view::{EventsView, Running};
 use crate::csp_view::CspView;
-use crate::online_view::{Installed, LaunchConfig, OnlineView, OpenBrowser, Source as OnlineSource};
+use crate::online_view::{Installed, LaunchConfig, OnlineActivity, OnlineView, OpenBrowser, Source as OnlineSource};
 use crate::replays_view::{ReplayLaunchConfig, ReplaysView, Source as ReplaysSource};
 use crate::setups_view::SetupsView;
 use crate::mods_view::{ModsChanged, ModsNavigate, ModsTarget, ModsView};
@@ -507,6 +507,8 @@ pub struct CmApp {
     in_nation: Entity<TextInput>,
     in_proton: Entity<TextInput>,
     in_download_dir: Entity<TextInput>,
+    in_discord_app_id: Entity<TextInput>,
+    discord: ac_core::discord::RichPresence,
     download_usage: String,
     download_working: bool,
     clear_download_confirm: Option<PathBuf>,
@@ -638,6 +640,9 @@ impl CmApp {
         let in_proton = cx.new(|cx| TextInput::new(cx, "Auto-detect", proton_text));
         let download_text = settings.download_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         let in_download_dir = cx.new(|cx| TextInput::new(cx, "Default cache directory", download_text));
+        let in_discord_app_id = cx.new(|cx| TextInput::new(cx, "Discord Application ID", settings.discord_app_id.clone()));
+        let discord = ac_core::discord::RichPresence::new(settings.discord_rpc, settings.discord_app_id.clone());
+        discord.set(Some(ac_core::discord::Presence::idle()));
 
         let last = settings.last_quick_drive.clone().unwrap_or_default();
         let (mode, practice_minutes, laps, opponents, ai_level, start_position) = match last.mode {
@@ -758,6 +763,8 @@ impl CmApp {
             in_nation,
             in_proton,
             in_download_dir,
+            in_discord_app_id,
+            discord,
             download_usage: "Not measured yet".into(),
             download_working: false,
             clear_download_confirm: None,
@@ -1073,6 +1080,17 @@ impl CmApp {
                 if let Some(events) = &self.events { events.update(cx, |view, cx| view.set_running(true, cx)); }
                 if let Some(online) = &self.online { online.update(cx, |view, cx| view.set_running(true, cx)); }
                 if let Some(replays) = &self.replays_view { replays.update(cx, |view, cx| view.set_running(true, cx)); }
+                let car_name = self.selected_car().map(|c| c.name.as_str()).unwrap_or(&q.car_id);
+                let track_name = self.selected_track().map(|t| t.layout.name.as_str()).unwrap_or(&q.track_id);
+                let mode_name = match self.mode {
+                    ModeKind::Practice => "Practice",
+                    ModeKind::Hotlap => "Hotlap",
+                    ModeKind::Race => "Race",
+                };
+                self.discord.set(Some(ac_core::discord::Presence::playing(
+                    car_name.to_owned(),
+                    format!("{track_name} · {mode_name}"),
+                )));
                 self.set_status("Assetto Corsa is starting…", false, cx);
                 cx.spawn(async move |this, cx| {
                     let (code, captured) = cx
@@ -1096,6 +1114,7 @@ impl CmApp {
                         if let Some(events) = &this.events { events.update(cx, |view, cx| view.set_running(false, cx)); }
                         if let Some(online) = &this.online { online.update(cx, |view, cx| view.set_running(false, cx)); }
                         if let Some(replays) = &this.replays_view { replays.update(cx, |view, cx| view.refresh(cx)); replays.update(cx, |view, cx| view.set_running(false, cx)); }
+                        this.discord.set(Some(ac_core::discord::Presence::idle()));
                         match code {
                             Ok(c) if c.success() => {
                                 let msg = match captured {
@@ -1137,13 +1156,16 @@ impl CmApp {
             );
         }
         let proton = self.in_proton.read(cx).text();
+        let discord_app_id = self.in_discord_app_id.read(cx).text().trim().to_owned();
         self.settings.ac_root = Some(root.clone());
         self.settings.driver_name = self.in_driver.read(cx).text();
         self.settings.nationality = self.in_nation.read(cx).text().to_uppercase();
         self.settings.proton = (!proton.trim().is_empty()).then(|| PathBuf::from(proton.trim()));
+        self.settings.discord_app_id = discord_app_id.clone();
         if let Err(e) = self.settings.save() {
             return self.set_status(format!("Couldn't save settings: {e:#}"), true, cx);
         }
+        self.discord.configure(self.settings.discord_rpc, discord_app_id);
         let changed = self.ac_root.as_ref() != Some(&root);
         self.ac_root = Some(root);
         if changed {
@@ -2214,6 +2236,11 @@ impl CmApp {
                     this.game_running = event.0;
                     if let Some(events) = &this.events { events.update(cx, |v, cx| v.set_running(event.0, cx)); }
                     cx.notify();
+                })
+                .detach();
+                cx.subscribe(&view, |this, _, event: &OnlineActivity, _| {
+                    let presence = event.0.clone().unwrap_or_else(ac_core::discord::Presence::idle);
+                    this.discord.set(Some(presence));
                 })
                 .detach();
                 cx.subscribe_in(&view, window, |this, _, event: &OpenBrowser, window, cx| {
@@ -3679,6 +3706,7 @@ impl CmApp {
                 &self.in_nation,
                 &self.in_proton,
                 &self.in_download_dir,
+                &self.in_discord_app_id,
             ]
             .iter()
             .any(|input| input.read(cx).is_focused(window))
@@ -5797,6 +5825,32 @@ impl CmApp {
             ))
             .child(hint("Three-letter code, for example ITA, GBR or JOR."));
 
+        let discord_on = self.settings.discord_rpc;
+        let discord_panel = panel()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section_title("Discord"))
+            .child(row(
+                "Rich Presence",
+                chip("settings-discord-rpc", if discord_on { "Enabled" } else { "Disabled" }, discord_on)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings.discord_rpc = !this.settings.discord_rpc;
+                        this.settings.discord_app_id = this.in_discord_app_id.read(cx).text().trim().to_owned();
+                        this.discord.configure(this.settings.discord_rpc, this.settings.discord_app_id.clone());
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ))
+            .child(row(
+                "Application ID",
+                div()
+                    .w(px(280.))
+                    .child(self.in_discord_app_id.clone())
+                    .into_any_element(),
+            ))
+            .child(hint("Optional. Shows your car, track or online server in Discord via local IPC. Create an app at discord.com/developers/applications and paste its Application ID."));
+
         let downloads = panel()
             .flex().flex_col().gap_2()
             .child(section_title("Browser downloads"))
@@ -5872,6 +5926,7 @@ impl CmApp {
                 .child(downloads)
                 .child(game)
                 .child(driver)
+                .child(discord_panel)
                 .child(
                     div().flex().justify_end().child(
                         primary_button_pad("save-settings", "Save", self.pad_label(NavAction::Primary))
