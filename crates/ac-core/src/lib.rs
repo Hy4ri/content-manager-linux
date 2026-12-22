@@ -21,10 +21,12 @@ pub mod launch;
 pub mod mods;
 pub mod online;
 pub mod paths;
+pub mod presets;
 pub mod race;
 pub mod replays;
 pub mod results;
 pub mod settings;
+pub mod setups;
 pub mod update;
 
 /// Steam app id of Assetto Corsa.

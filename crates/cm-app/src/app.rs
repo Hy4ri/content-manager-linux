@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use ac_core::content::{self, Car, TrackEntry, Weather};
 use ac_core::game_cfg::{self, GameConfig, Kind, Setting, Tab};
+use ac_core::presets::{self, Preset};
 use ac_core::race::{self, Conditions, Mode, QuickDrive};
 use ac_core::settings::{PickerView, Settings};
 use ac_core::{acd, install, launch, mods, paths, update};
@@ -27,6 +28,7 @@ use crate::events_view::{EventsView, Running};
 use crate::csp_view::CspView;
 use crate::online_view::{Installed, LaunchConfig, OnlineView, Source as OnlineSource};
 use crate::replays_view::{ReplayLaunchConfig, ReplaysView, Source as ReplaysSource};
+use crate::setups_view::SetupsView;
 use crate::mods_view::{ModsChanged, ModsNavigate, ModsTarget, ModsView};
 use crate::nav::{InputDevice, NavAction, PadKind};
 use crate::text_input::TextInput;
@@ -39,7 +41,9 @@ use crate::widgets::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     QuickDrive,
+    Presets,
     Cars,
+    Setups,
     Tracks,
     Career,
     SpecialEvents,
@@ -59,9 +63,9 @@ enum Page {
 /// Top-level tabs in bar order; L1/R1 walk these. Each tab owns one or more pages, and
 /// L2/R2 walk the pages inside the active tab (shown as a sub-tab strip when there are several).
 const TABS: [(&str, &[Page]); 9] = [
-    ("Drive", &[Page::QuickDrive]),
+    ("Drive", &[Page::QuickDrive, Page::Presets]),
     ("Online", &[Page::Online, Page::OnlineFavourites, Page::OnlineRecent]),
-    ("Garage", &[Page::Cars]),
+    ("Garage", &[Page::Cars, Page::Setups]),
     ("Tracks", &[Page::Tracks]),
     ("Career", &[Page::Career]),
     ("Events", &[Page::SpecialEvents]),
@@ -82,7 +86,9 @@ fn page_label(page: Page) -> &'static str {
         Page::OnlineFavourites => "Favourites",
         Page::OnlineRecent => "Recent",
         Page::QuickDrive => "Drive",
+        Page::Presets => "Presets",
         Page::Cars => "Garage",
+        Page::Setups => "Setups",
         Page::Tracks => "Tracks",
         Page::Career => "Career",
         Page::SpecialEvents => "Events",
@@ -426,6 +432,11 @@ pub struct CmApp {
     csp_view: Option<Entity<CspView>>,
     online: Option<Entity<OnlineView>>,
     replays_view: Option<Entity<ReplaysView>>,
+    setups_view: Option<Entity<SetupsView>>,
+    presets: Vec<Preset>,
+    preset_name_input: Entity<TextInput>,
+    preset_save_open: bool,
+    preset_confirm_delete: Option<String>,
 
     car: Option<usize>,
     skin: usize,
@@ -679,6 +690,11 @@ impl CmApp {
             csp_view: None,
             online: None,
             replays_view: None,
+            setups_view: None,
+            presets: presets::load().unwrap_or_default(),
+            preset_name_input: cx.new(|cx| TextInput::new(cx, "Preset name (optional)", "")),
+            preset_save_open: false,
+            preset_confirm_delete: None,
             settings,
             ac_root,
             content: Arc::default(),
@@ -868,6 +884,10 @@ impl CmApp {
                 if let Some(replays) = &this.replays_view {
                     let content = this.content.clone();
                     replays.update(cx, |v, cx| v.set_content(content, cx));
+                }
+                if let Some(setups) = &this.setups_view {
+                    let content = this.content.clone();
+                    setups.update(cx, |v, cx| v.set_content(content, cx));
                 }
                 this.loading = false;
                 this.restore_selection();
@@ -1132,6 +1152,7 @@ impl CmApp {
             self.csp_view = None;
             self.online = None;
             self.replays_view = None;
+            self.setups_view = None;
         }
         self.set_status("Settings saved.", false, cx);
         if changed {
@@ -2248,6 +2269,254 @@ impl CmApp {
         }
     }
 
+    fn ensure_setups(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.ac_root.clone() else { return };
+        if self.setups_view.as_ref().is_some_and(|v| v.read(cx).root != root) {
+            self.setups_view = None;
+        }
+        let active_car = self.selected_car().map(|c| c.id.clone());
+        let active_track = self.selected_track().map(|t| t.track_id.clone());
+        let device = self.input_device;
+        let pad = self.connected_pad;
+        match &self.setups_view {
+            Some(view) => {
+                let content = self.content.clone();
+                view.update(cx, |v, cx| {
+                    v.set_content(content, cx);
+                    v.set_active_combo(active_car, active_track, cx);
+                    v.set_input_device(device, cx);
+                    v.set_connected_pad(pad, cx);
+                });
+            }
+            None => {
+                let content = self.content.clone();
+                let view = cx.new(|cx| SetupsView::new(root, content, active_car, active_track, cx));
+                view.update(cx, |v, cx| {
+                    v.set_input_device(device, cx);
+                    v.set_connected_pad(pad, cx);
+                });
+                self.setups_view = Some(view);
+            }
+        }
+    }
+
+    fn save_preset(&mut self, cx: &mut Context<Self>) {
+        let Some(q) = self.quick_drive(cx) else {
+            return self.set_status("Pick a car and a track first.", true, cx);
+        };
+        let typed = self.preset_name_input.read(cx).text();
+        let default_name = match (self.selected_car(), self.selected_track()) {
+            (Some(c), Some(t)) => format!("{} · {}", c.name, t.layout.name),
+            _ => format!("{} @ {}", q.car_id, q.track_id),
+        };
+        let name = if typed.trim().is_empty() { default_name } else { typed };
+        let preset = presets::new_preset(name.clone(), q);
+        self.presets.insert(0, preset);
+        if let Err(e) = presets::save(&self.presets) {
+            self.presets.remove(0);
+            return self.set_status(format!("Couldn't save preset: {e:#}"), true, cx);
+        }
+        self.preset_name_input.update(cx, |i, cx| i.set_text("", cx));
+        self.preset_save_open = false;
+        self.set_status(format!("Saved preset \"{name}\"."), false, cx);
+    }
+
+    fn apply_preset(&mut self, id: &str, go_drive: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(preset) = self.presets.iter().find(|p| p.id == id).cloned() else {
+            return;
+        };
+        let q = preset.quick_drive;
+        let c = &self.content;
+        if let Some(ix) = c.cars.iter().position(|x| x.id == q.car_id) {
+            self.car = Some(ix);
+            self.skin = c.cars[ix].skins.iter().position(|s| s.id == q.skin_id).unwrap_or(0);
+        }
+        if let Some(ix) = c.tracks.iter().position(|t| {
+            t.track_id == q.track_id && t.layout.layout_id == q.layout_id
+        }).or_else(|| c.tracks.iter().position(|t| t.track_id == q.track_id)) {
+            self.track = Some(ix);
+        }
+        match q.mode {
+            Mode::Practice { minutes } => {
+                self.mode = ModeKind::Practice;
+                self.practice_minutes = minutes;
+            }
+            Mode::Hotlap => {
+                self.mode = ModeKind::Hotlap;
+            }
+            Mode::Race { laps, opponents, ai_level, starting_position } => {
+                self.mode = ModeKind::Race;
+                self.laps = laps;
+                self.opponents = opponents;
+                self.ai_level = ai_level;
+                self.start_position = starting_position;
+            }
+        }
+        self.time_seconds = q.conditions.time_seconds;
+        self.ambient = q.conditions.ambient_c.round() as i32;
+        if c.weather.iter().any(|w| w.id == q.conditions.weather_id) {
+            self.weather_id = q.conditions.weather_id;
+        }
+        self.penalties = q.penalties;
+        if go_drive && self.page != Page::QuickDrive {
+            self.goto_page(Page::QuickDrive, window, cx);
+        }
+        self.set_status(format!("Loaded preset \"{}\".", preset.name), false, cx);
+    }
+
+    fn delete_preset(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.preset_confirm_delete.as_deref() != Some(id) {
+            self.preset_confirm_delete = Some(id.to_owned());
+            cx.notify();
+            return;
+        }
+        let backup = self.presets.clone();
+        self.presets.retain(|p| p.id != id);
+        self.preset_confirm_delete = None;
+        if let Err(e) = presets::save(&self.presets) {
+            self.presets = backup;
+            return self.set_status(format!("Couldn't delete preset: {e:#}"), true, cx);
+        }
+        self.set_status("Deleted preset.", false, cx);
+    }
+
+    fn presets_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let save_row = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .w(px(300.))
+                    .px_2()
+                    .py_1()
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(theme::raised())
+                    .border_1()
+                    .border_color(theme::border())
+                    .child(self.preset_name_input.clone()),
+            )
+            .child(
+                primary_button("preset-page-save", "Save current combo")
+                    .on_click(cx.listener(|this, _, _, cx| this.save_preset(cx))),
+            );
+
+        let body = if self.presets.is_empty() {
+            div()
+                .p_4()
+                .text_sm()
+                .text_color(theme::muted())
+                .child("No presets saved yet. Pick a car, track, weather, and mode on Drive, then save it here.")
+                .into_any_element()
+        } else {
+            let cards: Vec<_> = self
+                .presets
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let q = &p.quick_drive;
+                    let car_name = self
+                        .content
+                        .cars
+                        .iter()
+                        .find(|c| c.id == q.car_id)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| q.car_id.clone());
+                    let track_name = self
+                        .content
+                        .tracks
+                        .iter()
+                        .find(|t| t.track_id == q.track_id && t.layout.layout_id == q.layout_id)
+                        .map(|t| t.layout.name.clone())
+                        .unwrap_or_else(|| q.track_id.clone());
+                    let meta = format!(
+                        "{} · {} · {:.0}°C · {}",
+                        presets::mode_summary(&q.mode),
+                        presets::time_summary(q.conditions.time_seconds),
+                        q.conditions.ambient_c,
+                        q.conditions.weather_id
+                    );
+                    let id_load = p.id.clone();
+                    let id_del = p.id.clone();
+                    let confirming = self.preset_confirm_delete.as_deref() == Some(p.id.as_str());
+                    panel()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::BOLD)
+                                        .truncate()
+                                        .child(p.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme::muted())
+                                        .truncate()
+                                        .child(format!("{car_name} · {track_name}")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::faint())
+                                        .truncate()
+                                        .child(meta),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    primary_button(("preset-load", i), "Load")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.apply_preset(&id_load, true, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    button(
+                                        ("preset-del", i),
+                                        if confirming { "Confirm" } else { "Delete" },
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.delete_preset(&id_del, cx);
+                                    })),
+                                ),
+                        )
+                })
+                .collect();
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(cards)
+                .into_any_element()
+        };
+
+        div()
+            .id("presets-page")
+            .flex()
+            .flex_col()
+            .size_full()
+            .gap_3()
+            .p_4()
+            .overflow_y_scroll()
+            .child(section_title("Quick Drive Presets"))
+            .child(save_row)
+            .child(body)
+    }
+
     fn goto_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.weather_menu = None;
         self.time_dragging = false;
@@ -2268,6 +2537,9 @@ impl CmApp {
         }
         if let Some(source) = replays_source(page) {
             self.ensure_replays(source, cx);
+        }
+        if page == Page::Setups {
+            self.ensure_setups(cx);
         }
         if let Some(browser) = &self.browser {
             browser.update(cx, |browser, cx| browser.set_active(page == Page::Browser, cx));
@@ -2360,6 +2632,9 @@ impl CmApp {
         if let Some(replays) = &self.replays_view {
             replays.update(cx, |v, cx| v.set_connected_pad(pad, cx));
         }
+        if let Some(setups) = &self.setups_view {
+            setups.update(cx, |v, cx| v.set_connected_pad(pad, cx));
+        }
         cx.notify();
     }
 
@@ -2415,6 +2690,19 @@ impl CmApp {
                 replays.update(cx, |view, cx| {
                     view.set_input_device(device, cx);
                     view.pad(name, cx)
+                })
+            });
+            if handled || name != "B" {
+                return;
+            }
+        }
+        if self.page == Page::Setups && !matches!(name, "LSHOULDER" | "RSHOULDER" | "LTRIGGER" | "RTRIGGER") {
+            let device = self.input_device;
+            let action = crate::nav::from_pad(name);
+            let handled = self.setups_view.as_ref().is_some_and(|setups| {
+                setups.update(cx, |view, cx| {
+                    view.set_input_device(device, cx);
+                    action.is_some_and(|a| view.handle_nav(a, cx))
                 })
             });
             if handled || name != "B" {
@@ -2777,6 +3065,19 @@ impl CmApp {
                 }
                 None => hints.push(h(NavAction::Back, "Back")),
             },
+            Page::Setups => match &self.setups_view {
+                Some(setups) => {
+                    for (action, text) in setups.read(cx).hints() {
+                        hints.push(h(action, text));
+                    }
+                }
+                None => hints.push(h(NavAction::Back, "Back")),
+            },
+            Page::Presets => {
+                hints.push(h(NavAction::SubPrev, "Prev page"));
+                hints.push(h(NavAction::SubNext, "Next page"));
+                hints.push(h(NavAction::Back, "Back"));
+            }
             Page::Game => {
                 hints.push(h(NavAction::SubPrev, "Prev page"));
                 hints.push(h(NavAction::SubNext, "Next page"));
@@ -3908,7 +4209,89 @@ impl CmApp {
                     .gap_3()
                     .overflow_y_scroll()
                     .child(car_card)
-                    .child(track_card),
+                    .child(track_card)
+                    .child(
+                        panel()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(section_title("Presets"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                button("qd-preset-save-toggle", if self.preset_save_open { "Cancel" } else { "+ Save preset" })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.preset_save_open = !this.preset_save_open;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .when(!self.presets.is_empty(), |d| {
+                                                d.child(
+                                                    button("qd-preset-manage", "Manage")
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.goto_page(Page::Presets, window, cx);
+                                                        })),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .when(self.preset_save_open, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded(px(theme::RADIUS_SM))
+                                                .bg(theme::raised())
+                                                .border_1()
+                                                .border_color(theme::border())
+                                                .child(self.preset_name_input.clone()),
+                                        )
+                                        .child(
+                                            primary_button("qd-preset-save-confirm", "Save")
+                                                .on_click(cx.listener(|this, _, _, cx| this.save_preset(cx))),
+                                        ),
+                                )
+                            })
+                            .when(self.presets.is_empty() && !self.preset_save_open, |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::faint())
+                                        .child("Save your current car, track, weather, time, and opponents as a 1-click preset."),
+                                )
+                            })
+                            .when(!self.presets.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .children(self.presets.iter().take(6).enumerate().map(|(i, p)| {
+                                            let id = p.id.clone();
+                                            chip(("qd-preset", i), p.name.clone(), false)
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.apply_preset(&id, false, window, cx);
+                                                }))
+                                        })),
+                                )
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -5488,6 +5871,16 @@ impl Render for CmApp {
                     let (car_h, track_h) = drive_geometry(f32::from(vp.width), f32::from(vp.height));
                     self.quick_drive_page(car_h, track_h, cx).into_any_element()
                 }
+                Page::Presets => self.presets_page(cx).into_any_element(),
+                Page::Setups => match &self.setups_view {
+                    Some(view) => div().size_full().child(view.clone()).into_any_element(),
+                    None => div()
+                        .p_4()
+                        .text_sm()
+                        .text_color(theme::muted())
+                        .child("Set your Assetto Corsa folder in Settings to manage car setups.")
+                        .into_any_element(),
+                },
                 Page::Cars => {
                     let vp = window.viewport_size();
                     let strip = self.selected_car().is_some_and(|c| !c.skins.is_empty());
@@ -5601,6 +5994,9 @@ impl Render for CmApp {
                     }
                     if let Some(replays) = &this.replays_view {
                         replays.update(cx, |v, cx| v.set_input_device(InputDevice::Mouse, cx));
+                    }
+                    if let Some(setups) = &this.setups_view {
+                        setups.update(cx, |v, cx| v.set_input_device(InputDevice::Mouse, cx));
                     }
                     cx.notify();
                 }
