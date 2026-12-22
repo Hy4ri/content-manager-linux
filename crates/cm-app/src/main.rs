@@ -12,6 +12,7 @@ mod mods_view;
 mod nav;
 mod online_view;
 mod replays_view;
+mod setups_view;
 mod text_input;
 mod theme;
 mod widgets;
