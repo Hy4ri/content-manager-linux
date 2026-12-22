@@ -22,7 +22,10 @@ use gpui::{
     prelude::*, px, size,
 };
 
+#[cfg(not(feature = "inspector"))]
 actions!(cm, [Quit]);
+#[cfg(feature = "inspector")]
+actions!(cm, [Quit, ToggleInspector]);
 
 fn main() {
     // Chromium child processes must be dispatched before the app's CLI parser.
@@ -62,8 +65,100 @@ fn main() {
         text_input::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::load("secondary-q", Box::new(Quit), None, false, None, cx).unwrap(),
+            #[cfg(feature = "inspector")]
+            KeyBinding::load(
+                "secondary-shift-i",
+                Box::new(ToggleInspector),
+                None,
+                false,
+                None,
+                cx,
+            )
+            .unwrap(),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
+        #[cfg(feature = "inspector")]
+        {
+            cx.on_action(|_: &ToggleInspector, cx| {
+                if let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+                    let _ = window.update(cx, |_, window, cx| window.toggle_inspector(cx));
+                }
+            });
+            cx.set_inspector_renderer(Box::new(|inspector, window, cx| {
+                use gpui::{FontWeight, div};
+                let picking = inspector.is_picking();
+                let active_label = match inspector.active_element_id() {
+                    Some(id) => format!(
+                        "{}:{} (#{})",
+                        id.path.source_location.file(),
+                        id.path.source_location.line(),
+                        id.instance_id,
+                    ),
+                    None => "Click an element to inspect".to_string(),
+                };
+                let mut body = div()
+                    .id("gpui-inspector-panel")
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .min_w(px(300.))
+                    .max_w(px(460.))
+                    .bg(theme::surface())
+                    .border_l_1()
+                    .border_color(theme::border())
+                    .text_color(theme::text())
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("Element Inspector"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .child(
+                                        widgets::button(
+                                            "inspector-pick",
+                                            if picking { "Picking…" } else { "Pick" },
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.start_picking();
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        widgets::button("inspector-close", "Close").on_click(
+                                            |_event, window, cx| window.toggle_inspector(cx),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p_2()
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(theme::panel())
+                            .border_1()
+                            .border_color(theme::border())
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_middle()
+                            .child(active_label),
+                    );
+                for el in inspector.render_inspector_states(window, cx) {
+                    body = body.child(el);
+                }
+                body.into_any_element()
+            }));
+        }
         cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
                 cx.quit();

@@ -9,6 +9,10 @@ description = "Content Manager for Assetto Corsa, rewritten in Rust with GPUI"
 name = "cm-rs"
 path = "src/main.rs"
 
+[features]
+default = []
+inspector = ["gpui/inspector", "gpui_platform/inspector"]
+
 [dependencies]
 ac-core = { path = "../ac-core" }
 anyhow.workspace = true
