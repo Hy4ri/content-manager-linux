@@ -14,7 +14,7 @@ use ac_core::race::{self, Conditions, Mode, QuickDrive};
 use ac_core::settings::{PickerView, Settings};
 use ac_core::{acd, install, launch, mods, paths, update};
 use gpui::{
-    Bounds, BoxShadow, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent,
+    App, Bounds, BoxShadow, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
     PathPromptOptions, Pixels, ScrollHandle, ScrollStrategy, SharedString, UniformListScrollHandle,
     Window, canvas, deferred, div, img, point, prelude::*, px, relative, uniform_list,
@@ -1881,7 +1881,7 @@ impl CmApp {
                     this.capturing = Some(i);
                     this.pad_capturing = None;
                     this.pad_task = None;
-                    window.focus(&this.capture_focus);
+                    window.focus(&this.capture_focus, cx);
                     cx.notify();
                 }));
             let row = div()
@@ -2774,11 +2774,13 @@ impl CmApp {
             }
             Some(NavAction::Search) if self.page == Page::Cars => {
                 self.open_picker(PickerKind::Car, window);
-                self.car_filter.read(cx).focus(window);
+                let h = self.car_filter.read(cx).focus_handle(cx);
+                window.focus(&h, cx);
             }
             Some(NavAction::Search) if self.page == Page::Tracks => {
                 self.open_picker(PickerKind::Track, window);
-                self.track_filter.read(cx).focus(window);
+                let h = self.track_filter.read(cx).focus_handle(cx);
+                window.focus(&h, cx);
             }
             Some(NavAction::Menu) if self.page == Page::Cars => {
                 if let Some(c) = self.selected_car() {
@@ -3421,7 +3423,7 @@ impl CmApp {
         self.brand_menu_focus = Some(pos);
         self.brand_menu_scroll
             .scroll_to_item(pos / cols, ScrollStrategy::Center);
-        self.focus_root(window);
+        self.focus_root(window, cx);
         cx.notify();
     }
 
@@ -3529,7 +3531,8 @@ impl CmApp {
                         } else {
                             self.track_filter.clone()
                         };
-                        input.read(cx).focus(window);
+                        let h = input.read(cx).focus_handle(cx);
+                        window.focus(&h, cx);
                     }
                 }
                 _ => {}
@@ -3595,7 +3598,8 @@ impl CmApp {
                         } else {
                             self.track_filter.clone()
                         };
-                        input.read(cx).focus(window);
+                        let h = input.read(cx).focus_handle(cx);
+                        window.focus(&h, cx);
                     }
                 }
                 _ => {}
@@ -3627,7 +3631,8 @@ impl CmApp {
                     self.toggle_view_menu(cx);
                 } else {
                     let input = if kind == PickerKind::Car { self.car_filter.clone() } else { self.track_filter.clone() };
-                    input.read(cx).focus(window);
+                    let h = input.read(cx).focus_handle(cx);
+                    window.focus(&h, cx);
                 }
             }
             Some(NavAction::Secondary) => self.toggle_sort_menu(cx),
@@ -3666,7 +3671,7 @@ impl CmApp {
             .any(|input| input.read(cx).is_focused(window))
         {
             if key == "escape" {
-                window.focus(&self.root_focus);
+                window.focus(&self.root_focus, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -3676,7 +3681,7 @@ impl CmApp {
             && self.browser.as_ref().is_some_and(|b| b.read(cx).input_focused(window, cx))
         {
             if key == "escape" {
-                window.focus(&self.root_focus);
+                window.focus(&self.root_focus, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -3688,7 +3693,7 @@ impl CmApp {
             && online.read(cx).input_focused(window, cx)
         {
             if online.update(cx, |v, cx| v.input_key(key, window, cx)) {
-                window.focus(&self.root_focus);
+                window.focus(&self.root_focus, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -3697,7 +3702,7 @@ impl CmApp {
         // Typing into a CSP text field is not navigation; Esc hands focus back.
         if self.page == Page::Csp && self.csp_view.as_ref().is_some_and(|v| v.read(cx).input_focused(window, cx)) {
             if key == "escape" {
-                window.focus(&self.root_focus);
+                window.focus(&self.root_focus, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -3705,7 +3710,7 @@ impl CmApp {
         }
         if self.car_filter.read(cx).is_focused(window) || self.track_filter.read(cx).is_focused(window) {
             if matches!(key, "escape" | "down" | "enter") {
-                window.focus(&self.root_focus);
+                window.focus(&self.root_focus, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -3733,8 +3738,8 @@ impl CmApp {
         self.pad_press(name, window, cx);
     }
 
-    pub fn focus_root(&self, window: &mut Window) {
-        window.focus(&self.root_focus);
+    pub fn focus_root(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.root_focus, cx);
     }
 
     /// A labelled, focusable Drive row; the ring only shows for keyboard/pad.
@@ -3976,6 +3981,7 @@ impl CmApp {
                 offset: point(px(0.), px(6.)),
                 blur_radius: px(16.),
                 spread_radius: px(0.),
+                inset: false,
             }])
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -4702,7 +4708,7 @@ impl CmApp {
                     .collect()
             }),
         )
-        .track_scroll(self.brand_menu_scroll.clone())
+        .track_scroll(&self.brand_menu_scroll)
         .flex_1()
         .px_6();
         div()
@@ -4869,6 +4875,7 @@ impl CmApp {
                 offset: point(px(0.), px(6.)),
                 blur_radius: px(16.),
                 spread_radius: px(0.),
+                inset: false,
             }])
             .flex()
             .flex_col()
@@ -4976,6 +4983,7 @@ impl CmApp {
                 offset: point(px(0.), px(6.)),
                 blur_radius: px(16.),
                 spread_radius: px(0.),
+                inset: false,
             }])
             .flex()
             .flex_col()
@@ -5073,7 +5081,7 @@ impl CmApp {
                     }
                 }),
             )
-            .track_scroll(self.picker_scroll.clone())
+            .track_scroll(&self.picker_scroll)
             .flex_1()
             .px_6()
             .into_any_element()
@@ -5565,6 +5573,9 @@ impl CmApp {
                         .w(px(text_w - PANEL_INSET))
                         .text_xs()
                         .text_color(theme::muted())
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis_middle()
                         .child(state.archive.display().to_string()),
                 )
                 .child(section_title(format!("Found {}", state.items.len())));
@@ -5648,14 +5659,22 @@ impl CmApp {
                 .child(label(text))
                 .child(control)
         };
-        // Label above value so long paths get the whole panel width to wrap in.
+        // Label above value so long paths keep both prefix and trailing filename readable.
         let info = |text: &'static str, value: String| {
             div()
                 .flex()
                 .flex_col()
                 .w_full()
                 .child(div().text_xs().text_color(theme::muted()).child(text))
-                .child(div().w(px(text_w - PANEL_INSET)).text_sm().child(value))
+                .child(
+                    div()
+                        .w(px(text_w - PANEL_INSET))
+                        .text_sm()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis_middle()
+                        .child(value),
+                )
         };
         let hint = |text: &'static str| {
             div()
@@ -5961,6 +5980,9 @@ impl Render for CmApp {
         let status_err = self.status.as_ref().is_some_and(|(_, e)| *e);
 
         div()
+            .id("cm-root")
+            .role(gpui::Role::Application)
+            .aria_label("Content Manager (Rust)")
             .flex()
             .flex_col()
             .size_full()

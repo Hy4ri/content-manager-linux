@@ -116,8 +116,11 @@ pub fn button_pad(
     label: impl Into<SharedString>,
     pad_label: Option<&str>,
 ) -> Stateful<Div> {
+    let label: SharedString = label.into();
     div()
         .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
         .flex()
         .items_center()
         .gap_2()
@@ -132,7 +135,7 @@ pub fn button_pad(
         .cursor_pointer()
         .hover(|s| s.bg(theme::panel_hover()))
         .when_some(pad_label, |d, lbl| d.child(pad_badge(lbl)))
-        .child(label.into())
+        .child(label)
 }
 
 pub fn primary_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
@@ -144,8 +147,11 @@ pub fn primary_button_pad(
     label: impl Into<SharedString>,
     pad_label: Option<&str>,
 ) -> Stateful<Div> {
+    let label: SharedString = label.into();
     div()
         .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
         .flex()
         .items_center()
         .gap_2()
@@ -159,12 +165,15 @@ pub fn primary_button_pad(
         .cursor_pointer()
         .hover(|s| s.bg(theme::accent_hover()))
         .when_some(pad_label, |d, lbl| d.child(pad_badge_on_accent(lbl)))
-        .child(label.into())
+        .child(label)
 }
 
 pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool) -> Stateful<Div> {
+    let label: SharedString = label.into();
     div()
         .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
         .flex()
         .items_center()
         .min_h(px(theme::MIN_TARGET_H))
@@ -182,7 +191,7 @@ pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bo
         .when(!active, |d| {
             d.border_color(theme::border()).hover(|s| s.bg(theme::panel_hover()))
         })
-        .child(label.into())
+        .child(label)
 }
 
 pub fn section_title(text: impl Into<SharedString>) -> Div {
@@ -231,6 +240,7 @@ pub fn focus_ring(el: Stateful<Div>, focused: bool) -> Stateful<Div> {
                 offset: point(px(0.), px(0.)),
                 blur_radius: px(6.),
                 spread_radius: px(2.),
+                inset: false,
             }])
     } else {
         el.border_2().border_color(transparent_black())
@@ -305,7 +315,7 @@ pub fn h_scroller(
     let bg: Hsla = bg.into();
     let edges = |h: &ScrollHandle| {
         let x = -f32::from(h.offset().x);
-        let max = f32::from(h.max_offset().width);
+        let max = f32::from(h.max_offset().x);
         (x > 1., x < max - 1.)
     };
     let shown = edges(handle);
@@ -334,7 +344,7 @@ pub fn h_scroller(
             .block_mouse_except_scroll()
             .on_click(move |_, window, _| {
                 let view = f32::from(h.bounds().size.width);
-                let max = f32::from(h.max_offset().width);
+                let max = f32::from(h.max_offset().x);
                 let step = (view - 2. * SCROLL_EDGE_W).max(view * 0.5);
                 let x = -f32::from(h.offset().x) + if at_left { -step } else { step };
                 h.set_offset(point(px(-x.clamp(0., max)), h.offset().y));

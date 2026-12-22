@@ -50,6 +50,7 @@
           # LD_LIBRARY_PATH for the installed binary.
           runtimeLibs = with pkgs; [
             vulkan-loader
+            libglvnd
             wayland
             libxkbcommon
             libx11
@@ -72,7 +73,8 @@
                 startupWMClass = "cm-rs";
               };
 
-          cm-rs-src = pkgs.rustPlatform.buildRustPackage {
+          # GPUI 0.3.0 requires Rust 1.100+ (e.g. trim_prefix in gpui-macros).
+          cm-rs-src = pkgs.rustPackages_1_100.rustPlatform.buildRustPackage {
             pname = "cm-rs";
             version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
 
@@ -86,7 +88,13 @@
               ];
             };
 
-            cargoLock.lockFile = ./Cargo.lock;
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+              outputHashes = {
+                "calloop-0.14.3" = "sha256-5lWGGm6Wehf3RNFnhll0hMlUCXeVFHeoyHN4pbMS9zQ=";
+                "khronos-egl-6.0.0" = "sha256-VeDtEMFI7C9b5INaIIVI3AO9akPxXiE11TiM3Gw/knU=";
+              };
+            };
             CEF_PATH = "${cef-runtime}";
             cargoBuildFlags = [
               "-p"
@@ -116,6 +124,7 @@
               libxcb
               libx11
               vulkan-loader
+              libglvnd
               openssl
               zstd
             ];
@@ -214,13 +223,16 @@
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
           inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.cm-rs-src ];
-          packages = with pkgs; [ cargo rustc clippy rustfmt rust-analyzer ];
+          packages =
+            (with pkgs.rustPackages_1_100; [ cargo rustc clippy rustfmt ])
+            ++ [ pkgs.rust-analyzer ];
           # Same dlopen'd libraries as the wrapped binary, so `cargo run` works.
           LD_LIBRARY_PATH =
             (pkgs.lib.makeLibraryPath (
               with pkgs;
               [
                 vulkan-loader
+                libglvnd
                 wayland
                 libxkbcommon
                 libx11
@@ -232,7 +244,7 @@
             + ":${self.packages.${pkgs.stdenv.hostPlatform.system}.cef-runtime}";
           CEF_PATH = "${self.packages.${pkgs.stdenv.hostPlatform.system}.cef-runtime}";
           CM_RS_CEF_PATH = "${self.packages.${pkgs.stdenv.hostPlatform.system}.cef-runtime}";
-          RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+          RUST_SRC_PATH = "${pkgs.rustPackages_1_100.rustPlatform.rustLibSrc}";
         };
       });
 

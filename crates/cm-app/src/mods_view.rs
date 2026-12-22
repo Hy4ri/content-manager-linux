@@ -917,7 +917,7 @@ impl Render for ModsView {
                         .collect()
                 }),
             )
-            .track_scroll(self.scroll.clone())
+            .track_scroll(&self.scroll)
             .flex_1()
             .size_full()
             .into_any_element()

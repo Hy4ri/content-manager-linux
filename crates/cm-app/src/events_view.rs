@@ -2028,6 +2028,7 @@ impl EventsView {
         let row2 = if two_col {
             div()
                 .flex()
+                .items_stretch()
                 .gap(px(col_gap))
                 .child(details_card)
                 .child(targets_card)
@@ -2043,6 +2044,7 @@ impl EventsView {
         let row3 = if two_col {
             div()
                 .flex()
+                .items_stretch()
                 .gap(px(col_gap))
                 .child(sessions_card)
                 .child(progress_card)
@@ -2549,6 +2551,7 @@ impl EventsView {
         let row2 = if two_col {
             div()
                 .flex()
+                .items_stretch()
                 .gap(px(col_gap))
                 .child(details_card)
                 .child(targets_card)
@@ -2564,6 +2567,7 @@ impl EventsView {
         let row3 = if two_col {
             div()
                 .flex()
+                .items_stretch()
                 .gap(px(col_gap))
                 .child(sessions_card)
                 .child(progress_card)
@@ -2674,7 +2678,7 @@ impl EventsView {
                     .collect()
             }),
         )
-        .track_scroll(self.scroll.clone())
+        .track_scroll(&self.scroll)
         .flex_1()
         .min_h_0();
 

@@ -17,8 +17,15 @@ dirs = "6"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 sevenz-rust2 = { version = "0.25", default-features = false, features = ["bzip2", "deflate", "ppmd"] }
 unrar = "0.5.8"
-gpui = "0.2.2"
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
 unicode-segmentation = "1"
 
 [profile.release]
 lto = "thin"
+
+[patch.crates-io]
+# Linux: limits idle callbacks to about 10 ms per event-loop dispatch.
+calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
+# Linux EGL: return an error instead of panicking when eglGetError reports EGL_SUCCESS.
+khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }
