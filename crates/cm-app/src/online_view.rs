@@ -1276,6 +1276,7 @@ impl OnlineView {
         if s.password {
             self.passwords.insert(address.clone(), password);
         }
+        let prev_result_mtime = ac_core::results::race_out_mtime(&root);
         let since = SystemTime::now();
         let opts = launch::LaunchOptions { proton: self.config.proton.clone(), input: self.config.input.clone() };
         let mut child = match launch::start(&root, &opts) {
@@ -1299,6 +1300,7 @@ impl OnlineView {
                     let exit = child.wait();
                     let outcome = online::join_outcome(&root, since);
                     let cleared = online::clear_remote(&root);
+                    let _ = ac_core::results::capture_if_new(&root, prev_result_mtime, since, "online");
                     (exit, outcome, cleared)
                 })
                 .await;

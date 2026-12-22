@@ -483,38 +483,7 @@ impl Progress {
             let primary_kind = event.goals[0].kind.to_uppercase();
             match primary_kind.as_str() {
                 "TIME" => {
-                    let mut best_lap: Option<f64> = None;
-                    if let Some(extras) = result.get("extras").and_then(|e| e.as_array()) {
-                        for x in extras {
-                            if x.get("name").and_then(|n| n.as_str()) == Some("bestlap")
-                                && let Some(t) = x.get("time").and_then(|t| t.as_f64())
-                            {
-                                if t > 0.0 {
-                                    best_lap = Some(t);
-                                }
-                            }
-                        }
-                    }
-                    if best_lap.is_none()
-                        && let Some(sessions) = result.get("sessions").and_then(|s| s.as_array())
-                    {
-                        for sess in sessions {
-                            if let Some(bls) = sess.get("bestLaps").and_then(|b| b.as_array()) {
-                                for b in bls {
-                                    if b.get("car").and_then(|c| c.as_u64()) == Some(0) {
-                                        if let Some(t) = b.get("time").and_then(|t| t.as_f64()) {
-                                            if t > 0.0 {
-                                                best_lap = Some(match best_lap {
-                                                    Some(cur) => cur.min(t),
-                                                    None => t,
-                                                });
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let best_lap = crate::results::best_lap_from_value(result).map(|ms| ms as f64);
 
                     if let Some(t) = best_lap {
                         score = Some(t);
