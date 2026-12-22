@@ -159,6 +159,14 @@ pub fn clear_up(file: &mut IniFile) {
     file.remove_section("SPECIAL_EVENT");
 }
 
+/// Configures `race.ini` to launch a saved replay file.
+pub fn apply_replay(file: &mut IniFile, filename: &str) {
+    clear_up(file);
+    let replay = file.section_mut("REPLAY");
+    replay.set_bool("ACTIVE", true);
+    replay.set("FILENAME", filename);
+}
+
 /// Applies a quick-drive setup on top of an existing race.ini (so unknown
 /// keys AC or CSP rely on are kept).
 pub fn apply(file: &mut IniFile, q: &QuickDrive) {

@@ -26,6 +26,7 @@ use crate::content_sort::{CarSort, TrackSort};
 use crate::events_view::{EventsView, Running};
 use crate::csp_view::CspView;
 use crate::online_view::{Installed, LaunchConfig, OnlineView, Source as OnlineSource};
+use crate::replays_view::{ReplayLaunchConfig, ReplaysView, Source as ReplaysSource};
 use crate::mods_view::{ModsChanged, ModsNavigate, ModsTarget, ModsView};
 use crate::nav::{InputDevice, NavAction, PadKind};
 use crate::text_input::TextInput;
@@ -42,6 +43,8 @@ enum Page {
     Tracks,
     Career,
     SpecialEvents,
+    Replays,
+    Results,
     Install,
     InstalledMods,
     Browser,
@@ -55,13 +58,14 @@ enum Page {
 
 /// Top-level tabs in bar order; L1/R1 walk these. Each tab owns one or more pages, and
 /// L2/R2 walk the pages inside the active tab (shown as a sub-tab strip when there are several).
-const TABS: [(&str, &[Page]); 8] = [
+const TABS: [(&str, &[Page]); 9] = [
     ("Drive", &[Page::QuickDrive]),
     ("Online", &[Page::Online, Page::OnlineFavourites, Page::OnlineRecent]),
     ("Garage", &[Page::Cars]),
     ("Tracks", &[Page::Tracks]),
     ("Career", &[Page::Career]),
     ("Events", &[Page::SpecialEvents]),
+    ("Replays", &[Page::Replays, Page::Results]),
     ("Mods", &[Page::Browser, Page::Install, Page::InstalledMods]),
     ("Settings", &[Page::Game, Page::Csp, Page::Settings]),
 ];
@@ -82,6 +86,17 @@ fn page_label(page: Page) -> &'static str {
         Page::Tracks => "Tracks",
         Page::Career => "Career",
         Page::SpecialEvents => "Events",
+        Page::Replays => "Replays",
+        Page::Results => "History",
+    }
+}
+
+/// The Replays view's sub-page source.
+fn replays_source(page: Page) -> Option<ReplaysSource> {
+    match page {
+        Page::Replays => Some(ReplaysSource::Saved),
+        Page::Results => Some(ReplaysSource::History),
+        _ => None,
     }
 }
 
@@ -349,9 +364,9 @@ struct CarBrand {
 }
 
 #[derive(Default)]
-struct Content {
-    cars: Vec<Car>,
-    tracks: Vec<TrackEntry>,
+pub(crate) struct Content {
+    pub(crate) cars: Vec<Car>,
+    pub(crate) tracks: Vec<TrackEntry>,
     weather: Vec<Weather>,
     car_search: Vec<String>,
     car_brands: Vec<CarBrand>,
@@ -410,6 +425,7 @@ pub struct CmApp {
     mods_view: Option<Entity<ModsView>>,
     csp_view: Option<Entity<CspView>>,
     online: Option<Entity<OnlineView>>,
+    replays_view: Option<Entity<ReplaysView>>,
 
     car: Option<usize>,
     skin: usize,
@@ -662,6 +678,7 @@ impl CmApp {
             mods_view: None,
             csp_view: None,
             online: None,
+            replays_view: None,
             settings,
             ac_root,
             content: Arc::default(),
@@ -848,6 +865,10 @@ impl CmApp {
                     let installed = Installed::new(&this.content.cars, &this.content.tracks);
                     online.update(cx, |v, cx| v.set_installed(installed, cx));
                 }
+                if let Some(replays) = &this.replays_view {
+                    let content = this.content.clone();
+                    replays.update(cx, |v, cx| v.set_content(content, cx));
+                }
                 this.loading = false;
                 this.restore_selection();
                 this.refilter(cx);
@@ -1024,23 +1045,49 @@ impl CmApp {
             proton: self.settings.proton.clone(),
             input: self.settings.proton_input.clone(),
         };
+        let prev_result_mtime = ac_core::results::race_out_mtime(&root);
+        let began = std::time::SystemTime::now();
         match launch::start(&root, &opts) {
             Ok(mut child) => {
                 self.game_running = true;
                 if let Some(events) = &self.events { events.update(cx, |view, cx| view.set_running(true, cx)); }
                 if let Some(online) = &self.online { online.update(cx, |view, cx| view.set_running(true, cx)); }
+                if let Some(replays) = &self.replays_view { replays.update(cx, |view, cx| view.set_running(true, cx)); }
                 self.set_status("Assetto Corsa is starting…", false, cx);
                 cx.spawn(async move |this, cx| {
-                    let code = cx
+                    let (code, captured) = cx
                         .background_executor()
-                        .spawn(async move { child.wait() })
+                        .spawn(async move {
+                            let code = child.wait();
+                            let captured = match &code {
+                                Ok(c) if c.success() => ac_core::results::capture_if_new(
+                                    &root,
+                                    prev_result_mtime,
+                                    began,
+                                    "quick_drive",
+                                ),
+                                _ => Ok(None),
+                            };
+                            (code, captured)
+                        })
                         .await;
                     this.update(cx, |this, cx| {
                         this.game_running = false;
                         if let Some(events) = &this.events { events.update(cx, |view, cx| view.set_running(false, cx)); }
                         if let Some(online) = &this.online { online.update(cx, |view, cx| view.set_running(false, cx)); }
+                        if let Some(replays) = &this.replays_view { replays.update(cx, |view, cx| view.refresh(cx)); replays.update(cx, |view, cx| view.set_running(false, cx)); }
                         match code {
-                            Ok(c) if c.success() => this.set_status("Game closed.", false, cx),
+                            Ok(c) if c.success() => {
+                                let msg = match captured {
+                                    Ok(Some((entry, true))) => match entry.best_lap_ms {
+                                        Some(ms) => format!("Game closed. New PB: {}!", ac_core::results::format_lap_ms(ms)),
+                                        None => "Game closed. Result saved.".into(),
+                                    },
+                                    Ok(Some(_)) => "Game closed. Result saved.".into(),
+                                    _ => "Game closed.".into(),
+                                };
+                                this.set_status(msg, false, cx);
+                            }
                             Ok(c) => this.set_status(
                                 format!("Game exited with {c}. Is Steam running?"),
                                 true,
@@ -1084,6 +1131,7 @@ impl CmApp {
             self.mods_view = None;
             self.csp_view = None;
             self.online = None;
+            self.replays_view = None;
         }
         self.set_status("Settings saved.", false, cx);
         if changed {
@@ -2157,6 +2205,49 @@ impl CmApp {
         }
     }
 
+    fn ensure_replays(&mut self, source: ReplaysSource, cx: &mut Context<Self>) {
+        let Some(root) = self.ac_root.clone() else { return };
+        if self.replays_view.as_ref().is_some_and(|v| v.read(cx).root != root) && !self.game_running {
+            self.replays_view = None;
+        }
+        let config = ReplayLaunchConfig {
+            proton: self.settings.proton.clone(),
+            input: self.settings.proton_input.clone(),
+        };
+        let device = self.input_device;
+        let pad = self.connected_pad;
+        match &self.replays_view {
+            Some(view) => {
+                let content = self.content.clone();
+                view.update(cx, |v, cx| {
+                    v.configure(config);
+                    v.set_content(content, cx);
+                    v.set_input_device(device, cx);
+                    v.set_connected_pad(pad, cx);
+                    v.set_source(source, cx);
+                })
+            }
+            None => {
+                let running = self.game_running;
+                let content = self.content.clone();
+                let view = cx.new(|cx| ReplaysView::new(root, source, config, content, cx));
+                cx.subscribe(&view, |this, _, event: &Running, cx| {
+                    this.game_running = event.0;
+                    if let Some(events) = &this.events { events.update(cx, |v, cx| v.set_running(event.0, cx)); }
+                    if let Some(online) = &this.online { online.update(cx, |v, cx| v.set_running(event.0, cx)); }
+                    cx.notify();
+                })
+                .detach();
+                view.update(cx, |v, cx| {
+                    v.set_input_device(device, cx);
+                    v.set_connected_pad(pad, cx);
+                    v.set_running(running, cx);
+                });
+                self.replays_view = Some(view);
+            }
+        }
+    }
+
     fn goto_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.weather_menu = None;
         self.time_dragging = false;
@@ -2174,6 +2265,9 @@ impl CmApp {
         }
         if let Some(source) = online_source(page) {
             self.ensure_online(source, cx);
+        }
+        if let Some(source) = replays_source(page) {
+            self.ensure_replays(source, cx);
         }
         if let Some(browser) = &self.browser {
             browser.update(cx, |browser, cx| browser.set_active(page == Page::Browser, cx));
@@ -2263,6 +2357,9 @@ impl CmApp {
         if let Some(online) = &self.online {
             online.update(cx, |v, cx| v.set_connected_pad(pad, cx));
         }
+        if let Some(replays) = &self.replays_view {
+            replays.update(cx, |v, cx| v.set_connected_pad(pad, cx));
+        }
         cx.notify();
     }
 
@@ -2304,6 +2401,18 @@ impl CmApp {
             let device = self.input_device;
             let handled = self.csp_view.as_ref().is_some_and(|csp| {
                 csp.update(cx, |view, cx| {
+                    view.set_input_device(device, cx);
+                    view.pad(name, cx)
+                })
+            });
+            if handled || name != "B" {
+                return;
+            }
+        }
+        if replays_source(self.page).is_some() && !matches!(name, "LSHOULDER" | "RSHOULDER" | "LTRIGGER" | "RTRIGGER") {
+            let device = self.input_device;
+            let handled = self.replays_view.as_ref().is_some_and(|replays| {
+                replays.update(cx, |view, cx| {
                     view.set_input_device(device, cx);
                     view.pad(name, cx)
                 })
@@ -2655,6 +2764,14 @@ impl CmApp {
             Page::Online | Page::OnlineFavourites | Page::OnlineRecent => match &self.online {
                 Some(online) => {
                     for (action, text) in online.read(cx).hints() {
+                        hints.push(h(action, text));
+                    }
+                }
+                None => hints.push(h(NavAction::Back, "Back")),
+            },
+            Page::Replays | Page::Results => match &self.replays_view {
+                Some(replays) => {
+                    for (action, text) in replays.read(cx).hints() {
                         hints.push(h(action, text));
                     }
                 }
@@ -5427,6 +5544,15 @@ impl Render for CmApp {
                         .child("Set your Assetto Corsa folder in Settings to play online.")
                         .into_any_element(),
                 },
+                Page::Replays | Page::Results => match &self.replays_view {
+                    Some(view) => div().size_full().child(view.clone()).into_any_element(),
+                    None => div()
+                        .p_4()
+                        .text_sm()
+                        .text_color(theme::muted())
+                        .child("Set your Assetto Corsa folder in Settings to manage replays.")
+                        .into_any_element(),
+                },
             }
         };
         let show_status = self.status.as_ref().is_some_and(|(s, err)| {
@@ -5472,6 +5598,9 @@ impl Render for CmApp {
                     }
                     if let Some(online) = &this.online {
                         online.update(cx, |v, cx| v.set_input_device(InputDevice::Mouse, cx));
+                    }
+                    if let Some(replays) = &this.replays_view {
+                        replays.update(cx, |v, cx| v.set_input_device(InputDevice::Mouse, cx));
                     }
                     cx.notify();
                 }

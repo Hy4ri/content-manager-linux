@@ -737,6 +737,8 @@ impl EventsView {
                         );
                         let data: serde_json::Value =
                             serde_json::from_slice(&std::fs::read(&path)?)?;
+                        let source = if series.is_some() { "career" } else { "event" };
+                        let _ = ac_core::results::capture_if_new(&root, previous, began, source);
                         let expected_track = if event.layout.is_empty() {
                             event.track.clone()
                         } else {

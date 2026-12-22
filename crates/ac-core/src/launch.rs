@@ -33,6 +33,11 @@ pub fn write_online_race_ini(ac_root: &Path, q: &QuickDrive, join: &crate::onlin
     })
 }
 
+/// Writes race.ini to play a saved replay file (relative to `Documents/Assetto Corsa/replay`).
+pub fn write_replay_race_ini(ac_root: &Path, filename: &str) -> Result<PathBuf> {
+    edit_race_ini(ac_root, |ini| crate::race::apply_replay(ini, filename))
+}
+
 fn edit_race_ini(ac_root: &Path, edit: impl FnOnce(&mut IniFile)) -> Result<PathBuf> {
     let path = paths::race_ini_path(ac_root).context(
         "can't find AC's Documents folder. On Linux, start Assetto Corsa from Steam once so Proton creates its prefix.",

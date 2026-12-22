@@ -22,6 +22,8 @@ pub mod mods;
 pub mod online;
 pub mod paths;
 pub mod race;
+pub mod replays;
+pub mod results;
 pub mod settings;
 pub mod update;
 
