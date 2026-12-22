@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 use ac_core::ai_line::RacingLine;
 use ac_core::content::{self, Car, TrackEntry};
 use ac_core::launch;
-use ac_core::online::{self, CarSlot, Details, JoinOutcome, LobbyBusy, Pinger, Server, Store};
+use ac_core::online::{self, BookingResult, CarSlot, Details, JoinOutcome, LobbyBusy, Pinger, Server, SessionType, Store};
 use ac_core::race::QuickDrive;
 use ac_core::settings::ProtonInputSettings;
 use gpui::{
@@ -32,6 +32,12 @@ use crate::theme;
 use crate::widgets::{button, button_pad, chip, focus_ring, panel, picture, section_title, segmented, track_map};
 
 impl EventEmitter<Running> for OnlineView {}
+
+/// Emitted when the user clicks a missing car/track link to search it in the Mod Browser.
+#[derive(Clone, Debug)]
+pub struct OpenBrowser(pub String);
+
+impl EventEmitter<OpenBrowser> for OnlineView {}
 
 /// Past this the rows only grow empty space between columns.
 const MAX_W: f32 = 1800.;
@@ -70,10 +76,12 @@ enum Filter {
     Players,
     Free,
     Open,
+    Pickup,
+    Extended,
 }
 
 impl Filter {
-    const ALL: [Filter; 4] = [Filter::Installed, Filter::Players, Filter::Free, Filter::Open];
+    const ALL: [Filter; 6] = [Filter::Installed, Filter::Players, Filter::Free, Filter::Open, Filter::Pickup, Filter::Extended];
 
     fn label(self) -> &'static str {
         match self {
@@ -81,6 +89,8 @@ impl Filter {
             Filter::Players => "With drivers",
             Filter::Free => "Free slots",
             Filter::Open => "No password",
+            Filter::Pickup => "Pickup only",
+            Filter::Extended => "Extended info",
         }
     }
 }
@@ -309,6 +319,15 @@ impl CarChoice {
     }
 }
 
+#[derive(Clone, Debug)]
+struct BookingState {
+    address: String,
+    ip: String,
+    http_port: u16,
+    car: String,
+    until: Instant,
+}
+
 pub struct OnlineView {
     pub root: PathBuf,
     source: Source,
@@ -351,7 +370,7 @@ pub struct OnlineView {
     passwords: HashMap<String, String>,
 
     search: Entity<TextInput>,
-    filters: [bool; 4],
+    filters: [bool; 6],
     /// Column and descending, per source; `None` keeps the list's own order.
     sorts: [Option<(Sort, bool)>; 3],
     visible: Vec<RowRef>,
@@ -366,6 +385,8 @@ pub struct OnlineView {
 
     detail: Option<Detail>,
     detail_generation: u64,
+    booked: Option<BookingState>,
+    booking_busy: bool,
     password: Entity<TextInput>,
     detail_scroll: ScrollHandle,
     car_view: CarView,
@@ -417,7 +438,7 @@ impl OnlineView {
             lookups: HashMap::new(),
             passwords: HashMap::new(),
             search,
-            filters: [true, false, false, false],
+            filters: [true, false, false, false, false, false],
             sorts: [Some((Sort::Drivers, true)), None, None],
             visible: Vec::new(),
             selected: 0,
@@ -429,6 +450,8 @@ impl OnlineView {
             address,
             detail: None,
             detail_generation: 0,
+            booked: None,
+            booking_busy: false,
             password,
             detail_scroll: ScrollHandle::new(),
             car_view: CarView::Cards,
@@ -578,7 +601,11 @@ impl OnlineView {
         if self.running {
             return Some(("Running…".into(), false));
         }
-        Some(("Join".into(), self.join_blocker(cx).is_none()))
+        if self.booking_busy {
+            return Some(("Booking…".into(), false));
+        }
+        let label = if self.needs_booking() { "Book" } else { "Join" };
+        Some((label.into(), self.join_blocker(cx).is_none()))
     }
 
     // ---------- lobby ----------
@@ -900,6 +927,8 @@ impl OnlineView {
                     Filter::Players => s.clients > 0,
                     Filter::Free => !s.is_full(),
                     Filter::Open => !s.password,
+                    Filter::Pickup => s.pickup,
+                    Filter::Extended => s.has_extended_info(),
                 }
         })
     }
@@ -1028,7 +1057,7 @@ impl OnlineView {
     }
 
     fn clear_filters(&mut self, cx: &mut Context<Self>) {
-        self.filters = [false; 4];
+        self.filters = [false; 6];
         self.search.update(cx, |i, cx| i.set_text("", cx));
         self.refilter(cx);
     }
@@ -1176,15 +1205,28 @@ impl OnlineView {
             .map(|c| c.id.clone());
     }
 
+    fn is_booked(&self, address: &str) -> bool {
+        self.booked.as_ref().is_some_and(|b| b.address == address)
+    }
+
+    fn needs_booking(&self) -> bool {
+        self.detail
+            .as_ref()
+            .is_some_and(|d| d.server.as_ref().is_some_and(|s| !s.pickup) && !self.is_booked(&d.address))
+    }
+
     fn needs_password(&self) -> bool {
         self.detail.as_ref().and_then(|d| d.server.as_ref()).is_some_and(|s| s.password)
     }
 
-    /// Why Join can't be pressed right now, in words for the page.
+    /// Why Join or Book can't be pressed right now, in words for the page.
     fn join_blocker(&self, cx: &App) -> Option<String> {
         let d = self.detail.as_ref()?;
         if self.running {
             return Some("The game is running.".into());
+        }
+        if self.booking_busy {
+            return Some("Booking a slot…".into());
         }
         if self.steam_id.is_none() {
             return Some("Start Steam and sign in; servers identify drivers by their Steam account.".into());
@@ -1195,29 +1237,107 @@ impl OnlineView {
         let Some(s) = &d.server else {
             return Some(if d.loading { "Asking the server…".into() } else { "The server didn't answer.".into() });
         };
-        if !s.pickup {
-            return Some("This server uses booking, which cm-rs can't do yet.".into());
+        let booked_here = self.is_booked(&d.address);
+        if !s.pickup && !booked_here && s.session != SessionType::Booking {
+            return Some("This server uses booking. Wait for the next booking session to reserve a slot.".into());
         }
         if self.installed.track(&s.track).is_none() {
-            return Some(format!("Install the track {} to join. Get it from Mods → Get mods.", s.track));
+            return Some(format!("Install the track {} to join. Use Find track to search it in the Mod Browser.", s.track));
         }
         if !self.installed.has_any_car(s) {
-            return Some("None of this server's cars are installed.".into());
+            return Some("None of this server's cars are installed. Search them in the Mod Browser below.".into());
         }
         if let Some(problem) = self.csp_problem(s) {
             return Some(problem);
         }
-        let choices = self.car_choices();
-        let Some(car) = d.car.as_ref().and_then(|id| choices.iter().find(|c| &c.id == id)) else {
-            return Some("Every installed car is taken. Try again later.".into());
-        };
-        if !Self::choice_available(car) {
-            return Some(format!("No free {} on this server.", car.name));
-        }
-        if s.password && self.password.read(cx).text().is_empty() {
-            return Some("This server needs a password.".into());
+        if !booked_here {
+            let choices = self.car_choices();
+            let Some(car) = d.car.as_ref().and_then(|id| choices.iter().find(|c| &c.id == id)) else {
+                return Some("Every installed car is taken. Try again later.".into());
+            };
+            if !s.pickup && !car.installed {
+                return Some(format!("Install {} to book it.", car.name));
+            }
+            if s.pickup && !Self::choice_available(car) {
+                return Some(format!("No free {} on this server.", car.name));
+            }
+            if s.password && self.password.read(cx).text().is_empty() {
+                return Some("This server needs a password.".into());
+            }
         }
         None
+    }
+
+    fn book_slot(&mut self, cx: &mut Context<Self>) {
+        if let Some(reason) = self.join_blocker(cx) {
+            self.message = Some((reason, true));
+            cx.notify();
+            return;
+        }
+        let (Some(d), Some(guid)) = (self.detail.as_ref(), self.steam_id.clone()) else { return };
+        let (Some(s), Some(car_id)) = (d.server.clone(), d.car.clone()) else { return };
+        let Some(car) = self.installed.car(&car_id) else { return };
+        let skin = car.skins.first().map(|(sk, _)| sk.clone()).unwrap_or_default();
+        let driver = self.config.driver.clone();
+        let password = if s.password { self.password.read(cx).text() } else { String::new() };
+        let address = d.address.clone();
+        let ip = s.ip.clone();
+        let http_port = s.http_port;
+        self.booking_busy = true;
+        self.message = Some((format!("Booking {} on {}…", car.name, s.name), false));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { online::book(&ip, http_port, &car_id, &skin, &driver, "", &guid, &password) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.booking_busy = false;
+                match res {
+                    Ok(BookingResult::Booked(secs)) => {
+                        this.message = Some((BookingResult::Booked(secs).message(), false));
+                        this.booked = Some(BookingState {
+                            address,
+                            ip: s.ip,
+                            http_port: s.http_port,
+                            car: s.cars.iter().find(|c| c.eq_ignore_ascii_case(&this.detail.as_ref().and_then(|d| d.car.clone()).unwrap_or_default())).cloned().unwrap_or_default(),
+                            until: Instant::now() + Duration::from_secs(secs),
+                        });
+                    }
+                    Ok(other) => {
+                        this.message = Some((other.message(), true));
+                    }
+                    Err(e) => {
+                        this.message = Some((format!("Couldn't reach the server to book: {e:#}"), true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_booking(&mut self, cx: &mut Context<Self>) {
+        let (Some(b), Some(guid)) = (self.booked.clone(), self.steam_id.clone()) else { return };
+        self.booking_busy = true;
+        self.message = Some(("Cancelling booking…".into(), false));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { online::unbook(&b.ip, b.http_port, &guid) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.booking_busy = false;
+                this.booked = None;
+                this.message = Some(match res {
+                    Ok(()) => ("Booking cancelled.".into(), false),
+                    Err(e) => (format!("Cleared local booking (server replied: {e:#})."), true),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn select_car(&mut self, id: String, cx: &mut Context<Self>) {
@@ -1234,13 +1354,18 @@ impl OnlineView {
     }
 
     pub fn join(&mut self, cx: &mut Context<Self>) {
+        if self.needs_booking() {
+            self.book_slot(cx);
+            return;
+        }
         if let Some(reason) = self.join_blocker(cx) {
             self.message = Some((reason, true));
             cx.notify();
             return;
         }
         let (Some(d), Some(guid)) = (self.detail.as_ref(), self.steam_id.clone()) else { return };
-        let (Some(s), Some(car_id)) = (d.server.clone(), d.car.clone()) else { return };
+        let booked_car = self.booked.as_ref().filter(|b| b.address == d.address && !b.car.is_empty()).map(|b| b.car.clone());
+        let (Some(s), Some(car_id)) = (d.server.clone(), booked_car.or_else(|| d.car.clone())) else { return };
         let (Some(track), Some(car)) = (self.installed.track(&s.track), self.installed.car(&car_id)) else { return };
         let address = d.address.clone();
         let free_skin = match &d.slots {
@@ -1680,6 +1805,9 @@ impl OnlineView {
             if !s.pickup {
                 badges = badges.child(badge("Booking"));
             }
+            if s.has_extended_info() {
+                badges = badges.child(badge("Extended"));
+            }
         }
 
         let el = div()
@@ -1960,6 +2088,16 @@ impl OnlineView {
         let show_focus = self.shows_focus();
 
         // Hero: track picture, name, facts, badges, description.
+        let missing_track_url = server
+            .filter(|_| track.is_none())
+            .map(|s| {
+                d.details
+                    .as_ref()
+                    .and_then(|x| x.track_url.clone())
+                    .unwrap_or_else(|| online::mod_search_url("tracks", &s.track))
+            });
+        let booked_here = self.is_booked(&d.address);
+        let booked_until = self.booked.as_ref().filter(|b| b.address == d.address).map(|b| b.until);
         let pic_w = 300.;
         let picture_el = match track {
             Some(t) if t.preview.is_some() => picture(t.preview.clone(), 168.).w(px(pic_w)),
@@ -1971,11 +2109,18 @@ impl OnlineView {
                 .rounded(px(theme::RADIUS_SM))
                 .bg(theme::bg())
                 .flex()
+                .flex_col()
+                .gap_2()
                 .items_center()
                 .justify_center()
                 .text_sm()
                 .text_color(theme::muted())
-                .child(if server.is_some() { "Track not installed" } else { "" }),
+                .child(if server.is_some() { "Track not installed" } else { "" })
+                .when_some(missing_track_url, |el, url| {
+                    el.child(button("online-find-track", "Find track in Mod Browser").on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.emit(OpenBrowser(url.clone()));
+                    })))
+                }),
         };
         let name: SharedString = server.map(|s| s.name.clone()).unwrap_or_else(|| d.address.clone()).into();
         let mut facts: Vec<String> = Vec::new();
@@ -1989,6 +2134,9 @@ impl OnlineView {
             let mut net = Vec::new();
             if let Some(ms) = self.ping_of(s) {
                 net.push(format!("{ms} ms"));
+            }
+            if let Some(c) = d.details.as_ref().and_then(|x| x.city.as_deref()) {
+                net.push(c.to_owned());
             }
             // Servers without a GeoIP match report ["na", "na"].
             if !s.country.is_empty() && !s.country.eq_ignore_ascii_case("na") {
@@ -2009,6 +2157,17 @@ impl OnlineView {
             }
             if !s.pickup {
                 badges = badges.child(badge("Booking"));
+            }
+            if booked_here {
+                let label = match booked_until.map(|u| u.saturating_duration_since(Instant::now()).as_secs()) {
+                    Some(secs) if secs >= 60 => format!("Booked · {}m left", secs.div_ceil(60)),
+                    Some(secs) if secs > 0 => format!("Booked · {secs}s left"),
+                    _ => "Booked".into(),
+                };
+                badges = badges.child(badge_owned(label));
+            }
+            if s.has_extended_info() {
+                badges = badges.child(badge("Extended"));
             }
             if let Some(p) = &s.powered_by {
                 badges = badges.child(badge_owned(p.clone()));
@@ -2049,7 +2208,14 @@ impl OnlineView {
                         button_pad("online-reload", if d.loading { "Refreshing…" } else { "Refresh" }, self.pad_label(NavAction::Search))
                             .when(d.loading, |b| b.opacity(0.6))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.load_detail(cx))),
-                    ),
+                    )
+                    .when(booked_here, |el| {
+                        el.child(
+                            button("online-unbook", if self.booking_busy { "Cancelling…" } else { "Cancel booking" })
+                                .when(self.booking_busy, |b| b.opacity(0.6))
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_booking(cx))),
+                        )
+                    }),
             );
 
         // Problems first (amber), then how the last join went, then what blocks Join.
@@ -2103,6 +2269,12 @@ impl OnlineView {
                 (format!("{} of {} free", c.free, c.total), theme::ok())
             };
             let id = c.id.clone();
+            let car_search_url = (!c.installed).then(|| {
+                d.details
+                    .as_ref()
+                    .and_then(|x| x.car_urls.get(&c.id).cloned())
+                    .unwrap_or_else(|| online::mod_search_url("cars", &c.name))
+            });
             let name_line = div()
                 .flex()
                 .items_center()
@@ -2113,7 +2285,7 @@ impl OnlineView {
                 .id(("online-car", i))
                 .rounded(px(theme::RADIUS_MD))
                 .bg(if selected { theme::selected() } else { theme::panel() })
-                .when(!available, |d| d.opacity(0.55))
+                .when(!available, |d| d.opacity(0.75))
                 .when(available, |d| {
                     d.cursor_pointer().hover(|s| s.bg(theme::panel_hover())).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if let Some(det) = this.detail.as_mut() {
@@ -2131,7 +2303,13 @@ impl OnlineView {
                     .p_2()
                     .child(picture(c.preview.clone(), 110.).w_full())
                     .child(name_line)
-                    .child(div().text_xs().text_color(status.1).child(status.0)),
+                    .child(div().text_xs().text_color(status.1).child(status.0))
+                    .when_some(car_search_url, |el, url| {
+                        el.child(button(("online-find-car", i), "Find in Mod Browser").on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(OpenBrowser(url.clone()));
+                        })))
+                    }),
                 CarView::Details => {
                     let mut row = base
                         .w_full()
@@ -2152,7 +2330,21 @@ impl OnlineView {
                     for (key, _) in CAR_STATS {
                         row = row.child(div().w(px(STAT_W)).flex_shrink_0().text_sm().text_right().truncate().child(c.spec(key)));
                     }
-                    row.child(div().w(px(120.)).flex_shrink_0().text_xs().text_right().text_color(status.1).child(status.0))
+                    let tail = div()
+                        .w(px(120.))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap_1()
+                        .child(div().text_xs().text_right().text_color(status.1).child(status.0))
+                        .when_some(car_search_url, |el, url| {
+                            el.child(button(("online-find-car", i), "Find mod").on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                cx.emit(OpenBrowser(url.clone()));
+                            })))
+                        });
+                    row.child(tail)
                 }
             };
             let focused = show_focus && focus == offset + i;
@@ -2326,6 +2518,13 @@ fn conditions_text(d: &Details) -> String {
         // AssettoServer reports grip as 0–1 or as a percentage depending on version.
         let pct = if g <= 1. { g * 100. } else { g };
         parts.push(format!("grip {pct:.0}%"));
+    }
+    if let Some(t) = d.grip_transfer {
+        let pct = if t <= 1. { t * 100. } else { t };
+        parts.push(format!("transfer {pct:.0}%"));
+    }
+    if let Some(hz) = d.frequency_hz {
+        parts.push(format!("{hz} Hz"));
     }
     parts.join(" · ")
 }
