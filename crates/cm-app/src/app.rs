@@ -12,6 +12,7 @@ use ac_core::game_cfg::{self, GameConfig, Kind, Setting, Tab};
 use ac_core::presets::{self, Preset};
 use ac_core::race::{self, Conditions, Mode, QuickDrive};
 use ac_core::settings::{PickerView, Settings};
+use ac_core::doctor::{self, CheckStatus, DoctorReport};
 use ac_core::{acd, install, launch, mods, paths, update};
 use gpui::{
     App, Bounds, BoxShadow, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
@@ -512,6 +513,8 @@ pub struct CmApp {
     download_usage: String,
     download_working: bool,
     clear_download_confirm: Option<PathBuf>,
+    doctor_report: Option<DoctorReport>,
+    doctor_busy: bool,
 
     game_cfg: Option<GameConfig>,
     game_error: Option<String>,
@@ -768,6 +771,8 @@ impl CmApp {
             download_usage: "Not measured yet".into(),
             download_working: false,
             clear_download_confirm: None,
+            doctor_report: None,
+            doctor_busy: false,
             game_cfg: None,
             game_error: None,
             game_tab: Tab::Video,
@@ -1273,6 +1278,147 @@ impl CmApp {
         self.clear_download_confirm = None;
         self.set_status("Download directory saved. New downloads use it immediately; existing files have not been moved.", false, cx);
         self.refresh_download_usage(cx);
+    }
+
+    fn run_doctor(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.start_doctor_check(cx);
+    }
+
+    fn start_doctor_check(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.ac_root.clone() else {
+            self.set_status("Set your Assetto Corsa folder first.", true, cx);
+            return;
+        };
+        if self.doctor_busy {
+            return;
+        }
+        self.doctor_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_executor()
+                .spawn(async move { doctor::run(&root) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.doctor_busy = false;
+                let summary = report.summary();
+                let is_err = report.counts().2 > 0;
+                this.doctor_report = Some(report);
+                this.set_status(format!("Doctor: {summary}"), is_err, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn install_doctor_fonts(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.ac_root.clone() else {
+            self.set_status("Set your Assetto Corsa folder first.", true, cx);
+            return;
+        };
+        if self.doctor_busy {
+            return;
+        }
+        self.doctor_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let copied = doctor::install_bundled_fonts(&root)?;
+                    let report = doctor::run(&root);
+                    Ok::<_, anyhow::Error>((copied, report))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.doctor_busy = false;
+                match res {
+                    Ok((copied, report)) => {
+                        this.doctor_report = Some(report);
+                        let msg = if copied == 0 {
+                            "No missing AC fonts to copy.".into()
+                        } else {
+                            format!(
+                                "Copied {copied} font file{} into the Proton prefix.",
+                                if copied == 1 { "" } else { "s" }
+                            )
+                        };
+                        this.set_status(msg, false, cx);
+                    }
+                    Err(e) => this.set_status(format!("Font install failed: {e:#}"), true, cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn install_csp_from_archive(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.ac_root.clone() else {
+            self.set_status("Set your Assetto Corsa folder first.", true, cx);
+            return;
+        };
+        if self.doctor_busy || self.busy {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select CSP archive (.zip or .7z)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(archive) = paths.into_iter().next() else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.doctor_busy = true;
+                this.set_status(
+                    format!(
+                        "Installing CSP from {}…",
+                        archive.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                    false,
+                    cx,
+                );
+            })
+            .ok();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let copied = doctor::install_csp_archive(&archive, &root)?;
+                    let report = doctor::run(&root);
+                    Ok::<_, anyhow::Error>((copied, report))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.doctor_busy = false;
+                match res {
+                    Ok((copied, report)) => {
+                        let ver = report
+                            .csp_version
+                            .as_deref()
+                            .map(|v| format!("CSP {v}"))
+                            .unwrap_or_else(|| "CSP".into());
+                        this.doctor_report = Some(report);
+                        this.csp_view = None;
+                        this.set_status(format!("Installed {ver} ({copied} files)."), false, cx);
+                    }
+                    Err(e) => this.set_status(format!("CSP install failed: {e:#}"), true, cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_csp_page(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Err(e) = mods::open_url(doctor::CSP_PATCH_URL) {
+            self.set_status(format!("Couldn't open CSP page: {e:#}"), true, cx);
+        }
     }
 
     fn browse_download_directory(
@@ -5889,6 +6035,148 @@ impl CmApp {
                         })))))
             });
 
+        let doctor_panel = {
+            let can_run = self.ac_root.is_some() && !self.doctor_busy;
+            let has_missing_fonts = self
+                .doctor_report
+                .as_ref()
+                .is_some_and(|r| !r.missing_ac_fonts.is_empty());
+            let (summary_text, summary_color) = match &self.doctor_report {
+                _ if self.doctor_busy => ("Checking…".into(), theme::muted()),
+                Some(r) => {
+                    let (_, warn, fail) = r.counts();
+                    let col = if fail > 0 || warn > 0 {
+                        theme::error()
+                    } else {
+                        theme::ok()
+                    };
+                    (r.summary(), col)
+                }
+                None => ("Not checked yet".into(), theme::muted()),
+            };
+            let mut p = panel()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(section_title("Proton & CSP Doctor"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(summary_color)
+                                .child(summary_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(text_w - PANEL_INSET))
+                        .text_xs()
+                        .text_color(theme::muted())
+                        .child(
+                            "Checks Steam, Proton prefix, fonts, dwrite.dll, and the dbghelp.dll proxy. Optional CSP install extracts a local .zip or .7z archive into your AC folder.",
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            button("doctor-run", if self.doctor_busy { "Checking…" } else { "Run check" })
+                                .when(can_run, |d| d.on_click(cx.listener(Self::run_doctor)))
+                                .when(!can_run, |d| d.opacity(0.5)),
+                        )
+                        .when(has_missing_fonts, |d| {
+                            d.child(
+                                button("doctor-install-fonts", "Install AC fonts")
+                                    .when(can_run, |b| b.on_click(cx.listener(Self::install_doctor_fonts)))
+                                    .when(!can_run, |b| b.opacity(0.5)),
+                            )
+                        })
+                        .child(
+                            button("doctor-install-csp", "Install / update CSP…")
+                                .when(can_run && !self.busy, |d| {
+                                    d.on_click(cx.listener(Self::install_csp_from_archive))
+                                })
+                                .when(!can_run || self.busy, |d| d.opacity(0.5)),
+                        )
+                        .child(
+                            button("doctor-open-csp", "Get CSP")
+                                .on_click(cx.listener(Self::open_csp_page)),
+                        ),
+                );
+            if let Some(report) = &self.doctor_report {
+                let mut list = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme::border());
+                for c in &report.checks {
+                    let (badge, badge_color) = match c.status {
+                        CheckStatus::Ok => ("OK", theme::ok()),
+                        CheckStatus::Warn => ("WARN", theme::error()),
+                        CheckStatus::Fail => ("FAIL", theme::error()),
+                    };
+                    let mut row_el = div().flex().flex_col().gap_0p5().py_0p5().child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(46.))
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(badge_color)
+                                    .child(badge),
+                            )
+                            .child(
+                                div()
+                                    .w(px(190.))
+                                    .flex_shrink_0()
+                                    .text_sm()
+                                    .text_color(theme::text())
+                                    .child(c.label),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(theme::muted())
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis_middle()
+                                    .child(c.detail.clone()),
+                            ),
+                    );
+                    if let Some(hint_text) = &c.fix_hint {
+                        row_el = row_el.child(
+                            div()
+                                .pl(px(54.))
+                                .w(px(text_w - PANEL_INSET))
+                                .text_xs()
+                                .text_color(theme::faint())
+                                .child(hint_text.clone()),
+                        );
+                    }
+                    list = list.child(row_el);
+                }
+                p = p.child(list);
+            }
+            p
+        };
+
         let detected = panel()
             .flex()
             .flex_col()
@@ -5933,6 +6221,7 @@ impl CmApp {
                             .on_click(cx.listener(Self::save_settings)),
                     ),
                 )
+                .child(doctor_panel)
                 .child(detected),
         )
     }

@@ -150,7 +150,7 @@ const DEFAULT_DISABLE_HIDRAW: &str =
 /// True when the user has installed a local `dbghelp.dll` proxy alongside
 /// Wine's renamed `dbghelp_wine.dll` and `acs.publics.tsv` in the prefix.
 /// Symlinks (such as Proton's stock link to its builtin) are ignored.
-fn has_prefix_dbghelp_proxy(compat: &Path) -> bool {
+pub fn has_prefix_dbghelp_proxy(compat: &Path) -> bool {
     let sys32 = compat.join("pfx/drive_c/windows/system32");
     let proxy = sys32.join("dbghelp.dll");
     let is_regular_file = std::fs::symlink_metadata(&proxy).is_ok_and(|m| m.file_type().is_file());
