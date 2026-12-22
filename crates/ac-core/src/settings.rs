@@ -82,6 +82,10 @@ pub struct Settings {
     pub download_dir: Option<PathBuf>,
     pub car_picker_view: PickerView,
     pub track_picker_view: PickerView,
+    /// Broadcast driving status to Discord via local IPC.
+    pub discord_rpc: bool,
+    /// Discord Application ID used for Rich Presence handshakes.
+    pub discord_app_id: String,
 }
 
 impl Default for Settings {
@@ -96,6 +100,8 @@ impl Default for Settings {
             download_dir: None,
             car_picker_view: PickerView::default(),
             track_picker_view: PickerView::default(),
+            discord_rpc: false,
+            discord_app_id: String::new(),
         }
     }
 }

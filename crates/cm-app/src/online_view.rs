@@ -39,6 +39,12 @@ pub struct OpenBrowser(pub String);
 
 impl EventEmitter<OpenBrowser> for OnlineView {}
 
+/// Emitted when an online session starts (`Some`) or ends (`None`), for Discord Rich Presence.
+#[derive(Clone, Debug)]
+pub struct OnlineActivity(pub Option<ac_core::discord::Presence>);
+
+impl EventEmitter<OnlineActivity> for OnlineView {}
+
 /// Past this the rows only grow empty space between columns.
 const MAX_W: f32 = 1800.;
 const ROW_H: f32 = 64.;
@@ -388,6 +394,7 @@ pub struct OnlineView {
     booked: Option<BookingState>,
     booking_busy: bool,
     password: Entity<TextInput>,
+    nickname: Entity<TextInput>,
     detail_scroll: ScrollHandle,
     car_view: CarView,
     car_cols: usize,
@@ -404,10 +411,12 @@ impl OnlineView {
         cx.observe(&search, |this, _, cx| this.refilter(cx)).detach();
         let address = cx.new(|cx| TextInput::new(cx, "host:port, e.g. 203.0.113.5:8081", ""));
         let password = cx.new(|cx| TextInput::new(cx, "Server password", "").masked());
+        let nickname = cx.new(|cx| TextInput::new(cx, "Optional nickname (saved per server)", ""));
         let (store, store_error) = match Store::load() {
             Ok(s) => (s, None),
             Err(e) => (Store::default(), Some(format!("{e:#}"))),
         };
+        let filters = store.filters.as_array();
         let csp_build = ac_core::csp::installed_build(&root);
         let mut view = Self {
             root,
@@ -438,7 +447,7 @@ impl OnlineView {
             lookups: HashMap::new(),
             passwords: HashMap::new(),
             search,
-            filters: [true, false, false, false, false, false],
+            filters,
             sorts: [Some((Sort::Drivers, true)), None, None],
             visible: Vec::new(),
             selected: 0,
@@ -453,6 +462,7 @@ impl OnlineView {
             booked: None,
             booking_busy: false,
             password,
+            nickname,
             detail_scroll: ScrollHandle::new(),
             car_view: CarView::Cards,
             car_cols: 4,
@@ -538,12 +548,13 @@ impl OnlineView {
 
     /// Whether one of the page's text fields has keyboard focus (typed keys are not navigation).
     pub fn input_focused(&self, window: &Window, cx: &App) -> bool {
-        [&self.search, &self.address, &self.password].iter().any(|i| i.read(cx).is_focused(window))
+        [&self.search, &self.address, &self.password, &self.nickname].iter().any(|i| i.read(cx).is_focused(window))
     }
 
     /// A key pressed inside one of the text fields. Returns true when focus should go back to the page.
     pub fn input_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let in_password = self.password.read(cx).is_focused(window);
+        let in_nickname = self.nickname.read(cx).is_focused(window);
         let in_address = self.address.read(cx).is_focused(window);
         match key {
             "escape" => true,
@@ -551,11 +562,20 @@ impl OnlineView {
                 self.join(cx);
                 true
             }
+            "enter" if in_nickname => {
+                self.save_current_nickname(cx);
+                true
+            }
             "enter" if in_address => {
                 self.add_server(cx);
                 true
             }
-            "enter" | "down" if !in_password && !in_address => {
+            "enter" | "down" if !in_password && !in_nickname && !in_address => {
+                let q = self.search.read(cx).text();
+                if self.source == Source::Lobby && !q.trim().is_empty() {
+                    self.store.filters.push_query(&q);
+                    self.save_store();
+                }
                 self.focus = Focus::List;
                 cx.notify();
                 true
@@ -838,6 +858,21 @@ impl OnlineView {
         .detach();
     }
 
+    fn save_current_nickname(&mut self, cx: &mut Context<Self>) {
+        let Some(address) = self.detail.as_ref().map(|d| d.address.clone()) else { return };
+        let nick = self.nickname.read(cx).text();
+        if self.store.set_nickname(&address, &nick) {
+            self.save_store();
+            let msg = if nick.trim().is_empty() {
+                "Nickname cleared.".to_owned()
+            } else {
+                format!("Nickname saved for {address}.")
+            };
+            self.message = Some((msg, false));
+        }
+        cx.notify();
+    }
+
     fn save_store(&mut self) {
         if let Some(e) = &self.store_error {
             self.message = Some((format!("Favourites aren't saved until online.toml is fixed: {e}"), true));
@@ -947,7 +982,12 @@ impl OnlineView {
         let q = self.search.read(cx).text().trim().to_lowercase();
         let mut rows: Vec<RowRef> = match self.source {
             Source::Lobby => (0..self.lobby.len())
-                .filter(|&i| (q.is_empty() || self.lobby_search[i].contains(&q)) && self.passes(&self.lobby[i]))
+                .filter(|&i| {
+                    let s = &self.lobby[i];
+                    let nick_match = !q.is_empty()
+                        && self.store.nickname(&s.address()).is_some_and(|n| n.to_lowercase().contains(&q));
+                    (q.is_empty() || self.lobby_search[i].contains(&q) || nick_match) && self.passes(s)
+                })
                 .map(RowRef::Lobby)
                 .collect(),
             Source::Favourites | Source::Recent => (0..self.saved_list().len())
@@ -956,6 +996,7 @@ impl OnlineView {
                     q.is_empty()
                         || s.name.to_lowercase().contains(&q)
                         || s.address.contains(&q)
+                        || self.store.nickname(&s.address).is_some_and(|n| n.to_lowercase().contains(&q))
                         || self.row_server(RowRef::Saved(i)).is_some_and(|srv| srv.track.to_lowercase().contains(&q))
                 })
                 .map(RowRef::Saved)
@@ -974,6 +1015,13 @@ impl OnlineView {
     }
 
     fn row_title(&self, row: RowRef) -> String {
+        let addr = match row {
+            RowRef::Lobby(i) => self.lobby[i].address(),
+            RowRef::Saved(i) => self.saved_list()[i].address.clone(),
+        };
+        if let Some(nick) = self.store.nickname(&addr) {
+            return nick.to_owned();
+        }
         match (self.row_server(row), row) {
             (Some(s), _) => s.name.clone(),
             (None, RowRef::Saved(i)) => self.saved_list()[i].name.clone(),
@@ -1040,6 +1088,8 @@ impl OnlineView {
             BarItem::Filter(f) => {
                 let i = Filter::ALL.iter().position(|x| *x == f).unwrap_or(0);
                 self.filters[i] = !self.filters[i];
+                self.store.filters.set_array(self.filters);
+                self.save_store();
                 self.selected = 0;
                 self.scroll.scroll_to_item(0, ScrollStrategy::Top);
                 self.refilter(cx);
@@ -1058,6 +1108,8 @@ impl OnlineView {
 
     fn clear_filters(&mut self, cx: &mut Context<Self>) {
         self.filters = [false; 6];
+        self.store.filters.set_array(self.filters);
+        self.save_store();
         self.search.update(cx, |i, cx| i.set_text("", cx));
         self.refilter(cx);
     }
@@ -1074,9 +1126,18 @@ impl OnlineView {
     // ---------- server page ----------
 
     fn open_detail(&mut self, address: String, seed: Option<Server>, cx: &mut Context<Self>) {
+        if self.source == Source::Lobby {
+            let q = self.search.read(cx).text();
+            if !q.trim().is_empty() {
+                self.store.filters.push_query(&q);
+                self.save_store();
+            }
+        }
         self.message = None;
         let password = self.passwords.get(&address).cloned().unwrap_or_default();
         self.password.update(cx, |i, cx| i.set_text(password, cx));
+        let nickname = self.store.nickname(&address).unwrap_or_default().to_owned();
+        self.nickname.update(cx, |i, cx| i.set_text(nickname, cx));
         self.detail_generation += 1;
         self.detail = Some(Detail {
             address,
@@ -1367,6 +1428,8 @@ impl OnlineView {
         let booked_car = self.booked.as_ref().filter(|b| b.address == d.address && !b.car.is_empty()).map(|b| b.car.clone());
         let (Some(s), Some(car_id)) = (d.server.clone(), booked_car.or_else(|| d.car.clone())) else { return };
         let (Some(track), Some(car)) = (self.installed.track(&s.track), self.installed.car(&car_id)) else { return };
+        let car_name = car.name.clone();
+        let track_name = track.name.clone();
         let address = d.address.clone();
         let free_skin = match &d.slots {
             Some(Ok(slots)) => slots.iter().find(|c| c.model.eq_ignore_ascii_case(&car_id) && !c.connected).map(|c| c.skin.clone()),
@@ -1402,6 +1465,11 @@ impl OnlineView {
         if s.password {
             self.passwords.insert(address.clone(), password);
         }
+        let nick_input = self.nickname.read(cx).text();
+        if self.store.set_nickname(&address, &nick_input) {
+            self.save_store();
+        }
+        let display_name = self.store.nickname(&address).unwrap_or(&s.name).to_owned();
         let prev_result_mtime = ac_core::results::race_out_mtime(&root);
         let since = SystemTime::now();
         let opts = launch::LaunchOptions { proton: self.config.proton.clone(), input: self.config.input.clone() };
@@ -1415,8 +1483,12 @@ impl OnlineView {
             }
         };
         self.running = true;
-        self.message = Some((format!("Joining {}…", s.name), false));
+        self.message = Some((format!("Joining {display_name}…"), false));
         cx.emit(Running(true));
+        cx.emit(OnlineActivity(Some(ac_core::discord::Presence::playing(
+            display_name.clone(),
+            format!("{car_name} · {track_name}"),
+        ))));
         cx.notify();
         let name = s.name.clone();
         cx.spawn(async move |this, cx| {
@@ -1433,6 +1505,7 @@ impl OnlineView {
             let _ = this.update(cx, |this, cx| {
                 this.running = false;
                 cx.emit(Running(false));
+                cx.emit(OnlineActivity(None));
                 let joined = matches!(outcome, Some(JoinOutcome::Connected));
                 this.message = Some(match (&outcome, exit) {
                     (Some(JoinOutcome::Connected), _) => (format!("Back from {name}."), false),
@@ -1698,10 +1771,12 @@ impl OnlineView {
             RowRef::Lobby(_) => None,
         };
         let server = self.row_server(row);
-        let title: SharedString = server.map(|s| s.name.clone()).or(saved_name).unwrap_or_else(|| address.clone()).into();
+        let real_name: SharedString = server.map(|s| s.name.clone()).or(saved_name).unwrap_or_else(|| address.clone()).into();
+        let nickname = self.store.nickname(&address).map(str::to_owned);
+        let title: SharedString = nickname.clone().map(Into::into).unwrap_or_else(|| real_name.clone());
 
         let star = {
-            let (address, name) = (address.clone(), title.to_string());
+            let (address, name) = (address.clone(), real_name.to_string());
             div()
                 .id(("online-star", vis))
                 .w(px(cols.star))
@@ -1740,12 +1815,15 @@ impl OnlineView {
 
         let (sub, sub_warn): (String, bool) = match (server, lookup) {
             (Some(s), _) => {
-                let mut sub = session_text(s);
-                if !s.country.is_empty() && !s.country.eq_ignore_ascii_case("na") {
-                    sub.push_str(" · ");
-                    sub.push_str(&s.country);
+                let mut parts: Vec<String> = Vec::new();
+                if nickname.is_some() {
+                    parts.push(real_name.to_string());
                 }
-                (sub, false)
+                parts.push(session_text(s));
+                if !s.country.is_empty() && !s.country.eq_ignore_ascii_case("na") {
+                    parts.push(s.country.clone());
+                }
+                (parts.join(" · "), false)
             }
             (None, Some(Lookup::Failed(e))) => (format!("Offline · {e}"), true),
             _ => (format!("{address} · asking the server…"), false),
@@ -2029,7 +2107,39 @@ impl OnlineView {
                     )
                     .child(div().w(px(320.)).flex_shrink_0().child(self.search.clone())),
             )
-            .child(self.bar(cx));
+            .child(self.bar(cx))
+            .when(self.source == Source::Lobby && !self.store.filters.recent_queries.is_empty(), |d| {
+                let queries = self.store.filters.recent_queries.clone();
+                let mut row = div().flex().flex_wrap().items_center().gap_2()
+                    .child(div().mr_1().text_xs().text_color(theme::muted()).child("RECENT"));
+                for (i, q) in queries.into_iter().enumerate() {
+                    let q_set = q.clone();
+                    let label = q.clone();
+                    row = row.child(
+                        chip(("online-recent-q", i), label, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.search.update(cx, |inp, cx| inp.set_text(q_set.clone(), cx));
+                            this.selected = 0;
+                            this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                            this.refilter(cx);
+                        })),
+                    );
+                }
+                row = row.child(
+                    div()
+                        .id("online-recent-q-clear")
+                        .text_xs()
+                        .text_color(theme::muted())
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(theme::text()))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.store.filters.recent_queries.clear();
+                            this.save_store();
+                            cx.notify();
+                        }))
+                        .child("Clear"),
+                );
+                d.child(row)
+            });
 
         let notices = [
             self.message.clone(),
@@ -2122,8 +2232,13 @@ impl OnlineView {
                     })))
                 }),
         };
-        let name: SharedString = server.map(|s| s.name.clone()).unwrap_or_else(|| d.address.clone()).into();
+        let real_name: SharedString = server.map(|s| s.name.clone()).unwrap_or_else(|| d.address.clone()).into();
+        let nickname = self.store.nickname(&d.address).map(str::to_owned);
+        let name: SharedString = nickname.clone().map(Into::into).unwrap_or_else(|| real_name.clone());
         let mut facts: Vec<String> = Vec::new();
+        if nickname.is_some() {
+            facts.push(real_name.to_string());
+        }
         if let Some(s) = server {
             let mut place = self.track_name(&s.track);
             if let Some(len) = track.and_then(|t| t.length.as_deref()).map(crate::app::format_track_length).filter(|l| !l.is_empty()) {
@@ -2234,6 +2349,29 @@ impl OnlineView {
         let blocker_shown =
             notices.iter().any(|(t, _)| Some(t) == blocker.as_ref()) || (d.server.is_none() && d.error.is_some());
         let reachable = d.server.is_some() || d.loading;
+
+        let show_nickname = self.needs_password() || self.store.nickname(&d.address).is_some();
+        let nickname_row = show_nickname.then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(section_title("Nickname"))
+                .child(
+                    div()
+                        .id("online-nickname")
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .p_2()
+                        .rounded(px(theme::RADIUS_SM))
+                        .child(div().w(px(320.)).child(self.nickname.clone()))
+                        .child(button("online-nickname-save", "Save").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.save_current_nickname(cx);
+                        })))
+                        .child(div().text_xs().text_color(theme::muted()).child("Remembered per server in online.toml. Leave empty to clear.")),
+                )
+        });
 
         let password_row = self.needs_password().then(|| {
             let focused = show_focus && focus == 0;
@@ -2382,6 +2520,7 @@ impl OnlineView {
         }
         self.password_child = children.len();
         children.extend(password_row.map(|r| r.into_any_element()));
+        children.extend(nickname_row.map(|r| r.into_any_element()));
         self.view_child = children.len();
         if reachable {
             children.push(
