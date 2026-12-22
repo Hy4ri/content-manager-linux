@@ -116,8 +116,11 @@ pub fn button_pad(
     label: impl Into<SharedString>,
     pad_label: Option<&str>,
 ) -> Stateful<Div> {
+    let label: SharedString = label.into();
     div()
         .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
         .flex()
         .items_center()
         .gap_2()
@@ -132,7 +135,7 @@ pub fn button_pad(
         .cursor_pointer()
         .hover(|s| s.bg(theme::panel_hover()))
         .when_some(pad_label, |d, lbl| d.child(pad_badge(lbl)))
-        .child(label.into())
+        .child(label)
 }
 
 pub fn primary_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
@@ -144,8 +147,11 @@ pub fn primary_button_pad(
     label: impl Into<SharedString>,
     pad_label: Option<&str>,
 ) -> Stateful<Div> {
+    let label: SharedString = label.into();
     div()
         .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
         .flex()
         .items_center()
         .gap_2()
@@ -159,12 +165,15 @@ pub fn primary_button_pad(
         .cursor_pointer()
         .hover(|s| s.bg(theme::accent_hover()))
         .when_some(pad_label, |d, lbl| d.child(pad_badge_on_accent(lbl)))
-        .child(label.into())
+        .child(label)
 }
 
 pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool) -> Stateful<Div> {
+    let label: SharedString = label.into();
     div()
         .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
         .flex()
         .items_center()
         .min_h(px(theme::MIN_TARGET_H))
@@ -182,7 +191,7 @@ pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bo
         .when(!active, |d| {
             d.border_color(theme::border()).hover(|s| s.bg(theme::panel_hover()))
         })
-        .child(label.into())
+        .child(label)
 }
 
 pub fn section_title(text: impl Into<SharedString>) -> Div {

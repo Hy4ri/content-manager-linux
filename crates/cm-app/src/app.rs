@@ -5573,6 +5573,9 @@ impl CmApp {
                         .w(px(text_w - PANEL_INSET))
                         .text_xs()
                         .text_color(theme::muted())
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis_middle()
                         .child(state.archive.display().to_string()),
                 )
                 .child(section_title(format!("Found {}", state.items.len())));
@@ -5656,14 +5659,22 @@ impl CmApp {
                 .child(label(text))
                 .child(control)
         };
-        // Label above value so long paths get the whole panel width to wrap in.
+        // Label above value so long paths keep both prefix and trailing filename readable.
         let info = |text: &'static str, value: String| {
             div()
                 .flex()
                 .flex_col()
                 .w_full()
                 .child(div().text_xs().text_color(theme::muted()).child(text))
-                .child(div().w(px(text_w - PANEL_INSET)).text_sm().child(value))
+                .child(
+                    div()
+                        .w(px(text_w - PANEL_INSET))
+                        .text_sm()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis_middle()
+                        .child(value),
+                )
         };
         let hint = |text: &'static str| {
             div()
@@ -5969,6 +5980,9 @@ impl Render for CmApp {
         let status_err = self.status.as_ref().is_some_and(|(_, e)| *e);
 
         div()
+            .id("cm-root")
+            .role(gpui::Role::Application)
+            .aria_label("Content Manager (Rust)")
             .flex()
             .flex_col()
             .size_full()
