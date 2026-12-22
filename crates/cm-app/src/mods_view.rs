@@ -345,8 +345,11 @@ impl ModsView {
     /// Handles gamepad/keyboard navigation inside the Installed Mods view.
     /// Returns `true` if consumed, `false` to let `CmApp` handle fallback (e.g. Back to Drive).
     pub fn pad(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
-        match name {
-            "DPAD_UP" => {
+        let Some(action) = crate::nav::from_pad(name) else {
+            return false;
+        };
+        match action {
+            NavAction::Up => {
                 if !self.visible.is_empty() && self.selected > 0 {
                     self.selected -= 1;
                     self.confirm_delete = None;
@@ -355,7 +358,7 @@ impl ModsView {
                 }
                 true
             }
-            "DPAD_DOWN" => {
+            NavAction::Down => {
                 if !self.visible.is_empty() && self.selected + 1 < self.visible.len() {
                     self.selected += 1;
                     self.confirm_delete = None;
@@ -364,7 +367,7 @@ impl ModsView {
                 }
                 true
             }
-            "A" => {
+            NavAction::Confirm => {
                 if let Some(&idx) = self.visible.get(self.selected) {
                     let is_confirming = self
                         .items
@@ -379,33 +382,33 @@ impl ModsView {
                 }
                 false
             }
-            "DPAD_LEFT" | "DPAD_RIGHT" => {
+            NavAction::Left | NavAction::Right | NavAction::Secondary => {
                 let filters = [ModFilter::All, ModFilter::Cars, ModFilter::Tracks, ModFilter::Disabled];
                 let at = filters.iter().position(|&f| f == self.filter).unwrap_or(0);
-                let next = if name == "DPAD_RIGHT" {
-                    (at + 1) % filters.len()
-                } else {
+                let next = if action == NavAction::Left {
                     (at + filters.len() - 1) % filters.len()
+                } else {
+                    (at + 1) % filters.len()
                 };
                 self.filter = filters[next];
                 self.confirm_delete = None;
                 self.refilter(cx);
                 true
             }
-            "X" => {
+            NavAction::Menu => {
                 if let Some(&idx) = self.visible.get(self.selected) {
                     self.open_item_folder(idx, cx);
                     return true;
                 }
                 false
             }
-            "Y" => {
+            NavAction::Search => {
                 if !self.loading && !self.working {
                     self.refresh(cx);
                 }
                 true
             }
-            "B" => {
+            NavAction::Back => {
                 if self.confirm_delete.is_some() {
                     self.confirm_delete = None;
                     cx.notify();

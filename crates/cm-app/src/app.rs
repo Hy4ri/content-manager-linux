@@ -2340,54 +2340,84 @@ impl CmApp {
             }
         }
         let here = tab_of(self.page);
-        match name {
-            "LSHOULDER" => self.goto_page(TABS[(here + TABS.len() - 1) % TABS.len()].1[0], window, cx),
-            "RSHOULDER" => self.goto_page(TABS[(here + 1) % TABS.len()].1[0], window, cx),
-            "LTRIGGER" | "RTRIGGER" => {
+        let action = crate::nav::from_pad(name);
+        match action {
+            Some(NavAction::TabPrev) => {
+                self.goto_page(TABS[(here + TABS.len() - 1) % TABS.len()].1[0], window, cx);
+            }
+            Some(NavAction::TabNext) => {
+                self.goto_page(TABS[(here + 1) % TABS.len()].1[0], window, cx);
+            }
+            Some(NavAction::SubPrev) | Some(NavAction::SubNext) => {
                 let pages = TABS[here].1;
                 if pages.len() > 1 {
                     let at = pages.iter().position(|p| *p == self.page).unwrap_or(0);
-                    let next = if name == "RTRIGGER" { (at + 1) % pages.len() } else { (at + pages.len() - 1) % pages.len() };
+                    let next = if action == Some(NavAction::SubNext) {
+                        (at + 1) % pages.len()
+                    } else {
+                        (at + pages.len() - 1) % pages.len()
+                    };
                     self.goto_page(pages[next], window, cx);
                 }
             }
             _ if self.page == Page::QuickDrive => self.drive_press(name, window, cx),
-            "DPAD_UP" => self.pad_move(-1),
-            "DPAD_DOWN" => self.pad_move(1),
-            "A" if self.page == Page::Cars => self.open_picker(PickerKind::Car, window),
-            "A" if self.page == Page::Tracks => self.open_picker(PickerKind::Track, window),
-            "Y" if self.page == Page::Cars => {
+            Some(NavAction::Up) => self.pad_move(-1),
+            Some(NavAction::Down) => self.pad_move(1),
+            Some(NavAction::Left) | Some(NavAction::Right) if self.page == Page::Cars => {
+                self.step_skin(if action == Some(NavAction::Left) { -1 } else { 1 });
+            }
+            Some(NavAction::Left) | Some(NavAction::Right) if self.page == Page::Tracks => {
+                self.step_layout(if action == Some(NavAction::Left) { -1 } else { 1 });
+            }
+            Some(NavAction::Confirm) if self.page == Page::Cars => {
+                self.open_picker(PickerKind::Car, window);
+            }
+            Some(NavAction::Confirm) if self.page == Page::Tracks => {
+                self.open_picker(PickerKind::Track, window);
+            }
+            Some(NavAction::Search) if self.page == Page::Cars => {
+                self.open_picker(PickerKind::Car, window);
+                self.car_filter.read(cx).focus(window);
+            }
+            Some(NavAction::Search) if self.page == Page::Tracks => {
+                self.open_picker(PickerKind::Track, window);
+                self.track_filter.read(cx).focus(window);
+            }
+            Some(NavAction::Menu) if self.page == Page::Cars => {
                 if let Some(c) = self.selected_car() {
                     let dir = c.dir.clone();
                     cx.open_with_system(&dir);
                 }
             }
-            "Y" if self.page == Page::Tracks => {
+            Some(NavAction::Menu) if self.page == Page::Tracks => {
                 if let (Some(root), Some(t)) = (&self.ac_root, self.selected_track()) {
                     let dir = root.join("content").join("tracks").join(&t.track_id);
                     cx.open_with_system(&dir);
                 }
             }
-            "X" if self.page == Page::Game => {
+            Some(NavAction::Secondary) if self.page == Page::Game => {
                 let at = Tab::ALL.iter().position(|&t| t == self.game_tab).unwrap_or(0);
                 self.game_tab = Tab::ALL[(at + 1) % Tab::ALL.len()];
                 self.capturing = None;
                 self.pad_capturing = None;
                 self.pad_task = None;
             }
-            "START" if self.page == Page::Game => {
+            Some(NavAction::Secondary) if self.page == Page::Cars => self.step_skin(1),
+            Some(NavAction::Secondary) if self.page == Page::Tracks => self.step_layout(1),
+            Some(NavAction::Primary) if self.page == Page::Game => {
                 if self.game_cfg.as_ref().is_some_and(|c| !c.dirty_files().is_empty()) {
                     self.save_game(&ClickEvent::default(), window, cx);
                 }
             }
-            "START" if self.page == Page::Settings => {
+            Some(NavAction::Primary) if self.page == Page::Settings => {
                 self.save_settings(&ClickEvent::default(), window, cx);
             }
-            "B" if self.page != Page::QuickDrive => self.goto_page(Page::QuickDrive, window, cx),
-            "DPAD_LEFT" | "DPAD_RIGHT" if self.page == Page::Cars => self.step_skin(if name == "DPAD_LEFT" { -1 } else { 1 }),
-            "DPAD_LEFT" | "DPAD_RIGHT" if self.page == Page::Tracks => self.step_layout(if name == "DPAD_LEFT" { -1 } else { 1 }),
-            "X" => self.step_skin(1),
-            "START" if matches!(self.page, Page::QuickDrive | Page::Cars | Page::Tracks) => self.start_game(cx),
+            Some(NavAction::Back) if self.page != Page::QuickDrive => {
+                self.goto_page(Page::QuickDrive, window, cx);
+            }
+            Some(NavAction::Primary) if matches!(self.page, Page::QuickDrive | Page::Cars | Page::Tracks) => {
+                self.start_game(cx);
+            }
             _ => {}
         }
         cx.notify();
@@ -2576,7 +2606,14 @@ impl CmApp {
                     hints.push(hint(&format!("{} ↔", dev.label(NavAction::Left)), "Layout"));
                 }
                 hints.push(h(NavAction::Confirm, "Change"));
-                hints.push(h(NavAction::Search, "Folder"));
+                if self.page == Page::Cars && self.selected_car().is_some_and(|c| c.skins.len() > 1) {
+                    hints.push(h(NavAction::Secondary, "Next skin"));
+                }
+                if self.page == Page::Tracks && self.sibling_layouts().len() > 1 {
+                    hints.push(h(NavAction::Secondary, "Next layout"));
+                }
+                hints.push(h(NavAction::Search, "Search"));
+                hints.push(h(NavAction::Menu, "Folder"));
                 hints.push(h(NavAction::Back, "Drive"));
             }
             Page::Career => {
@@ -2599,8 +2636,9 @@ impl CmApp {
                 hints.push(hint(&format!("{} ↕", dev.label(NavAction::Up)), "Move"));
                 hints.push(hint(&format!("{} ↔", dev.label(NavAction::Left)), "Filter"));
                 hints.push(h(NavAction::Confirm, "Enable / Disable"));
-                hints.push(h(NavAction::Secondary, "Folder"));
+                hints.push(h(NavAction::Secondary, "Next filter"));
                 hints.push(h(NavAction::Search, "Refresh"));
+                hints.push(h(NavAction::Menu, "Folder"));
                 hints.push(h(NavAction::Back, "Back"));
             }
             Page::Csp => {
@@ -2773,19 +2811,22 @@ impl CmApp {
 
     /// One controller/keyboard press on the Drive page (tab/sub-tab buttons are handled earlier).
     fn drive_press(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = crate::nav::from_pad(name) else {
+            return;
+        };
         if let Some(at) = self.weather_menu {
             let n = self.content.weather.len();
-            match name {
-                "DPAD_UP" if at > 0 => self.focus_weather_option(at - 1),
-                "DPAD_DOWN" if at + 1 < n => self.focus_weather_option(at + 1),
-                "A" => {
+            match action {
+                NavAction::Up if at > 0 => self.focus_weather_option(at - 1),
+                NavAction::Down if at + 1 < n => self.focus_weather_option(at + 1),
+                NavAction::Confirm => {
                     if let Some(w) = self.content.weather.get(at) {
                         self.weather_id = w.id.clone();
                     }
                     self.weather_menu = None;
                 }
-                "B" => self.weather_menu = None,
-                "START" => {
+                NavAction::Back => self.weather_menu = None,
+                NavAction::Primary => {
                     self.weather_menu = None;
                     self.start_game(cx);
                 }
@@ -2797,20 +2838,20 @@ impl CmApp {
         let rows = self.drive_rows();
         let at = self.drive_focus.min(rows.len() - 1);
         let row = rows[at];
-        match name {
-            "DPAD_UP" => self.drive_focus = at.saturating_sub(1),
-            "DPAD_DOWN" => self.drive_focus = (at + 1).min(rows.len() - 1),
-            "DPAD_LEFT" => self.drive_adjust(row, -1, cx),
-            "DPAD_RIGHT" => self.drive_adjust(row, 1, cx),
-            "A" => match row {
+        match action {
+            NavAction::Up => self.drive_focus = at.saturating_sub(1),
+            NavAction::Down => self.drive_focus = (at + 1).min(rows.len() - 1),
+            NavAction::Left => self.drive_adjust(row, -1, cx),
+            NavAction::Right => self.drive_adjust(row, 1, cx),
+            NavAction::Confirm => match row {
                 DriveRow::Car => self.open_picker(PickerKind::Car, window),
                 DriveRow::Track => self.open_picker(PickerKind::Track, window),
                 DriveRow::Mode | DriveRow::Penalties => self.drive_adjust(row, 1, cx),
                 DriveRow::Weather => self.open_weather_menu(),
                 _ => {}
             },
-            "X" => self.drive_adjust(DriveRow::Car, 1, cx),
-            "START" => self.start_game(cx),
+            NavAction::Secondary => self.drive_adjust(DriveRow::Car, 1, cx),
+            NavAction::Primary => self.start_game(cx),
             _ => {}
         }
     }
@@ -2986,9 +3027,12 @@ impl CmApp {
             self.brand_menu_focus = Some(next);
             self.brand_menu_scroll
                 .scroll_to_item(next / cols, ScrollStrategy::Center);
-        } else if name == "A" {
+        } else if crate::nav::from_pad(name) == Some(NavAction::Confirm) {
             self.select_brand(self.brand_at(pos).map(|brand| brand.name.clone()), cx);
-        } else if matches!(name, "B" | "LTRIGGER" | "RTRIGGER") {
+        } else if matches!(
+            crate::nav::from_pad(name),
+            Some(NavAction::Back | NavAction::SubPrev | NavAction::SubNext)
+        ) {
             self.brand_menu_focus = None;
         }
     }
@@ -3022,28 +3066,29 @@ impl CmApp {
                     _ => 5,
                 },
             };
-            match name {
-                "DPAD_UP" => {
+            let action = crate::nav::from_pad(name);
+            match action {
+                Some(NavAction::Up) => {
                     if self.view_menu_focus >= 2 {
                         self.view_menu_focus = 1;
                     } else {
                         self.view_menu_focus = self.view_menu_focus.saturating_sub(1);
                     }
                 }
-                "DPAD_DOWN" => {
+                Some(NavAction::Down) => {
                     if self.view_menu_focus == 0 {
                         self.view_menu_focus = 1;
                     } else if self.view_menu_focus == 1 {
                         self.view_menu_focus = active_col_ix;
                     }
                 }
-                "DPAD_LEFT" if self.view_menu_focus > 2 => {
+                Some(NavAction::Left) if self.view_menu_focus > 2 => {
                     self.view_menu_focus -= 1;
                 }
-                "DPAD_RIGHT" if (2..5).contains(&self.view_menu_focus) => {
+                Some(NavAction::Right) if (2..5).contains(&self.view_menu_focus) => {
                     self.view_menu_focus += 1;
                 }
-                "A" => {
+                Some(NavAction::Confirm) => {
                     let target = match self.view_menu_focus {
                         0 => last_grid,
                         1 => PickerView::List,
@@ -3054,9 +3099,9 @@ impl CmApp {
                     };
                     self.set_picker_view(target, cx);
                 }
-                "B" | "VIEW" | "BACK" => self.view_menu_open = false,
-                "X" => self.toggle_sort_menu(cx),
-                "Y" => {
+                Some(NavAction::Back | NavAction::Menu) => self.view_menu_open = false,
+                Some(NavAction::Secondary) => self.toggle_sort_menu(cx),
+                Some(NavAction::Search) => {
                     if matches!(self.input_device, InputDevice::Xbox | InputDevice::PlayStation) {
                         self.view_menu_open = false;
                     } else {
@@ -3086,28 +3131,29 @@ impl CmApp {
             } else {
                 self.track_sort_desc
             };
-            match name {
-                "DPAD_UP" => {
+            let action = crate::nav::from_pad(name);
+            match action {
+                Some(NavAction::Up) => {
                     if self.sort_menu_focus >= asc_ix {
                         self.sort_menu_focus = option_count.saturating_sub(1);
                     } else {
                         self.sort_menu_focus = self.sort_menu_focus.saturating_sub(1);
                     }
                 }
-                "DPAD_DOWN" => {
+                Some(NavAction::Down) => {
                     if self.sort_menu_focus + 1 < option_count {
                         self.sort_menu_focus += 1;
                     } else if self.sort_menu_focus + 1 == option_count {
                         self.sort_menu_focus = if desc { desc_ix } else { asc_ix };
                     }
                 }
-                "DPAD_LEFT" if self.sort_menu_focus == desc_ix => {
+                Some(NavAction::Left) if self.sort_menu_focus == desc_ix => {
                     self.sort_menu_focus = asc_ix;
                 }
-                "DPAD_RIGHT" if self.sort_menu_focus == asc_ix => {
+                Some(NavAction::Right) if self.sort_menu_focus == asc_ix => {
                     self.sort_menu_focus = desc_ix;
                 }
-                "A" => {
+                Some(NavAction::Confirm) => {
                     if self.sort_menu_focus < option_count {
                         match kind {
                             PickerKind::Car => self.set_car_sort(CarSort::ALL[self.sort_menu_focus], cx),
@@ -3119,9 +3165,9 @@ impl CmApp {
                         self.set_picker_sort_desc(true, cx);
                     }
                 }
-                "B" | "X" => self.sort_menu_open = false,
-                "VIEW" | "BACK" => self.toggle_view_menu(cx),
-                "Y" => {
+                Some(NavAction::Back | NavAction::Secondary) => self.sort_menu_open = false,
+                Some(NavAction::Menu) => self.toggle_view_menu(cx),
+                Some(NavAction::Search) => {
                     if matches!(self.input_device, InputDevice::Xbox | InputDevice::PlayStation) {
                         self.toggle_view_menu(cx);
                     } else {
@@ -3146,18 +3192,19 @@ impl CmApp {
             self.picker_scroll.scroll_to_item(next / cols, ScrollStrategy::Center);
             return;
         }
-        match name {
-            "A" => {
+        let action = crate::nav::from_pad(name);
+        match action {
+            Some(NavAction::Confirm) => {
                 if let Some(&ix) = self.picker_view().get(at) {
                     self.pick(kind, ix, cx);
                 }
             }
-            "B" => {
+            Some(NavAction::Back) => {
                 self.sort_menu_open = false;
                 self.view_menu_open = false;
                 self.picker = None;
             }
-            "Y" => {
+            Some(NavAction::Search) => {
                 if matches!(self.input_device, InputDevice::Xbox | InputDevice::PlayStation) {
                     self.toggle_view_menu(cx);
                 } else {
@@ -3165,19 +3212,19 @@ impl CmApp {
                     input.read(cx).focus(window);
                 }
             }
-            "X" => self.toggle_sort_menu(cx),
-            "VIEW" | "BACK" => self.toggle_view_menu(cx),
-            "LSHOULDER" if len > 0 => {
+            Some(NavAction::Secondary) => self.toggle_sort_menu(cx),
+            Some(NavAction::Menu) => self.toggle_view_menu(cx),
+            Some(NavAction::TabPrev) if len > 0 => {
                 let page = cols * if self.active_picker_view().is_list() { 6 } else { 3 };
                 self.picker_focus = at.saturating_sub(page);
                 self.picker_scroll.scroll_to_item(self.picker_focus / cols, ScrollStrategy::Center);
             }
-            "RSHOULDER" if len > 0 => {
+            Some(NavAction::TabNext) if len > 0 => {
                 let page = cols * if self.active_picker_view().is_list() { 6 } else { 3 };
                 self.picker_focus = (at + page).min(len - 1);
                 self.picker_scroll.scroll_to_item(self.picker_focus / cols, ScrollStrategy::Center);
             }
-            "LTRIGGER" | "RTRIGGER" if kind == PickerKind::Car => self.open_brand_menu(window, cx),
+            Some(NavAction::SubPrev | NavAction::SubNext) if kind == PickerKind::Car => self.open_brand_menu(window, cx),
             _ => {}
         }
     }

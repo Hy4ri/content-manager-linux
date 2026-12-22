@@ -1336,10 +1336,13 @@ impl OnlineView {
 
     /// One controller press, already mapped from keys. Returns false to let the app handle it.
     pub fn pad(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(action) = crate::nav::from_pad(name) else {
+            return false;
+        };
         if self.detail.is_some() {
-            return self.detail_pad(name, window, cx);
+            return self.detail_pad(action, window, cx);
         }
-        if self.adding && name == "B" {
+        if self.adding && action == NavAction::Back {
             self.adding = false;
             cx.notify();
             return true;
@@ -1352,12 +1355,12 @@ impl OnlineView {
         if let Focus::Bar(i) = self.focus {
             self.focus = Focus::Bar(i.min(items.len().saturating_sub(1)));
         }
-        let handled = match (name, self.focus) {
-            ("START", _) => {
+        let handled = match (action, self.focus) {
+            (NavAction::Primary, _) => {
                 self.refresh(cx);
                 true
             }
-            ("Y", _) => {
+            (NavAction::Search, _) => {
                 if !self.is_pad() {
                     self.search.read(cx).focus(window);
                 } else {
@@ -1371,50 +1374,50 @@ impl OnlineView {
                 }
                 true
             }
-            ("DPAD_LEFT", Focus::Header(i)) => {
+            (NavAction::Left, Focus::Header(i)) => {
                 self.focus = Focus::Header(i.saturating_sub(1));
                 true
             }
-            ("DPAD_RIGHT", Focus::Header(i)) => {
+            (NavAction::Right, Focus::Header(i)) => {
                 self.focus = Focus::Header((i + 1).min(Sort::ALL.len() - 1));
                 true
             }
-            ("DPAD_UP", Focus::Header(_)) => {
+            (NavAction::Up, Focus::Header(_)) => {
                 self.focus = Focus::Bar(0);
                 true
             }
-            ("DPAD_DOWN", Focus::Header(_)) => {
+            (NavAction::Down, Focus::Header(_)) => {
                 self.focus = Focus::List;
                 self.scroll.scroll_to_item(self.selected, ScrollStrategy::Center);
                 true
             }
-            ("A", Focus::Header(i)) => {
+            (NavAction::Confirm, Focus::Header(i)) => {
                 self.click_sort(Sort::ALL[i], cx);
                 true
             }
-            ("DPAD_LEFT", Focus::Bar(i)) => {
+            (NavAction::Left, Focus::Bar(i)) => {
                 self.focus = Focus::Bar(i.saturating_sub(1));
                 true
             }
-            ("DPAD_RIGHT", Focus::Bar(i)) => {
+            (NavAction::Right, Focus::Bar(i)) => {
                 self.focus = Focus::Bar((i + 1).min(items.len().saturating_sub(1)));
                 true
             }
-            ("DPAD_DOWN", Focus::Bar(_)) => {
+            (NavAction::Down, Focus::Bar(_)) => {
                 // The header row only shows above rows.
                 if !self.visible.is_empty() {
                     self.focus = Focus::Header(self.header_focus());
                 }
                 true
             }
-            ("A", Focus::Bar(i)) => {
+            (NavAction::Confirm, Focus::Bar(i)) => {
                 if let Some(&item) = items.get(i) {
                     self.activate(item, window, cx);
                 }
                 true
             }
-            ("DPAD_UP", Focus::Bar(_)) => true,
-            ("DPAD_UP", Focus::List) => {
+            (NavAction::Up, Focus::Bar(_)) => true,
+            (NavAction::Up, Focus::List) => {
                 if self.selected == 0 {
                     self.focus = Focus::Header(self.header_focus());
                 } else {
@@ -1423,18 +1426,18 @@ impl OnlineView {
                 }
                 true
             }
-            ("DPAD_DOWN", Focus::List) => {
+            (NavAction::Down, Focus::List) => {
                 if self.selected + 1 < self.visible.len() {
                     self.selected += 1;
                     self.scroll.scroll_to_item(self.selected, ScrollStrategy::Center);
                 }
                 true
             }
-            ("A", Focus::List) => {
+            (NavAction::Confirm, Focus::List) => {
                 self.open_selected(cx);
                 true
             }
-            ("X", Focus::List) => {
+            (NavAction::Secondary, Focus::List) => {
                 self.toggle_selected_favourite(cx);
                 true
             }
@@ -1465,7 +1468,7 @@ impl OnlineView {
         cx.notify();
     }
 
-    fn detail_pad(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn detail_pad(&mut self, action: NavAction, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let (password, toggle, offset) = self.detail_stops();
         let cars = self.car_choices();
         let n = offset + cars.len();
@@ -1476,30 +1479,30 @@ impl OnlineView {
         let at = d.focus;
         let car_at = at.checked_sub(offset);
         let mut new_view = None;
-        match name {
-            "B" => self.close_detail(cx),
-            "START" => self.join(cx),
-            "X" => self.toggle_detail_favourite(cx),
-            "Y" => self.load_detail(cx),
-            "DPAD_LEFT" if at == toggle => new_view = Some(CarView::Cards),
-            "DPAD_RIGHT" if at == toggle => new_view = Some(CarView::Details),
-            "DPAD_LEFT" => {
+        match action {
+            NavAction::Back => self.close_detail(cx),
+            NavAction::Primary => self.join(cx),
+            NavAction::Secondary => self.toggle_detail_favourite(cx),
+            NavAction::Search => self.load_detail(cx),
+            NavAction::Left if at == toggle => new_view = Some(CarView::Cards),
+            NavAction::Right if at == toggle => new_view = Some(CarView::Details),
+            NavAction::Left => {
                 if let Some(c) = car_at.filter(|c| c % cols > 0) {
                     d.focus = offset + c - 1;
                 }
             }
-            "DPAD_RIGHT" => {
+            NavAction::Right => {
                 if let Some(c) = car_at.filter(|c| c % cols + 1 < cols && c + 1 < cars.len()) {
                     d.focus = offset + c + 1;
                 }
             }
-            "DPAD_UP" => match car_at {
+            NavAction::Up => match car_at {
                 Some(c) if c >= cols => d.focus = offset + c - cols,
                 Some(_) => d.focus = toggle,
                 None if at == toggle && password => d.focus = 0,
                 None => {}
             },
-            "DPAD_DOWN" => match car_at {
+            NavAction::Down => match car_at {
                 None if at < toggle => d.focus = toggle,
                 None if !cars.is_empty() => d.focus = offset,
                 Some(c) if c + cols < cars.len() => d.focus = offset + c + cols,
@@ -1507,7 +1510,7 @@ impl OnlineView {
                 Some(c) if (c / cols + 1) * cols < cars.len() => d.focus = offset + cars.len() - 1,
                 _ => {}
             },
-            "A" => match car_at {
+            NavAction::Confirm => match car_at {
                 None if password && at == 0 => self.password.read(cx).focus(window),
                 None => {
                     new_view = Some(match view {

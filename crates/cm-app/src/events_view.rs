@@ -542,20 +542,23 @@ impl EventsView {
 
     /// Returns true if the button press was consumed by this view.
     pub fn pad(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+        let Some(action) = crate::nav::from_pad(name) else {
+            return false;
+        };
         if self.career {
-            return self.pad_career(name, cx);
+            return self.pad_career(action, cx);
         }
-        if name == "B" {
+        if action == NavAction::Back {
             return false;
         }
-        match name {
-            "DPAD_UP" | "DPAD_DOWN" if !self.visible.is_empty() => {
+        match action {
+            NavAction::Up | NavAction::Down if !self.visible.is_empty() => {
                 let p = self
                     .visible
                     .iter()
                     .position(|&i| i == self.selected)
                     .unwrap_or(0);
-                let next = if name == "DPAD_UP" {
+                let next = if action == NavAction::Up {
                     p.saturating_sub(1)
                 } else {
                     (p + 1).min(self.visible.len() - 1)
@@ -563,34 +566,34 @@ impl EventsView {
                 self.selected = self.visible[next];
                 self.scroll.scroll_to_item(next, ScrollStrategy::Center);
             }
-            "X" => self.difficulty = (self.difficulty + 1) % 3,
-            "Y" => {
+            NavAction::Secondary => self.difficulty = (self.difficulty + 1) % 3,
+            NavAction::Search => {
                 self.reload(cx);
                 return true;
             }
-            "START" | "A" => self.start(cx),
+            NavAction::Primary | NavAction::Confirm => self.start(cx),
             _ => {}
         }
         cx.notify();
         true
     }
 
-    fn pad_career(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+    fn pad_career(&mut self, action: NavAction, cx: &mut Context<Self>) -> bool {
         match self.screen {
             CareerScreen::Series => {
                 let n = self.catalog.series.len();
                 let cols = self.series_cols.max(1);
-                match name {
-                    "B" => return false,
-                    "DPAD_LEFT" if n > 0 => self.series = self.series.saturating_sub(1),
-                    "DPAD_RIGHT" if n > 0 => self.series = (self.series + 1).min(n - 1),
-                    "DPAD_UP" if n > 0 => self.series = self.series.saturating_sub(cols),
-                    "DPAD_DOWN" if n > 0 => self.series = (self.series + cols).min(n - 1),
-                    "Y" => {
+                match action {
+                    NavAction::Back => return false,
+                    NavAction::Left if n > 0 => self.series = self.series.saturating_sub(1),
+                    NavAction::Right if n > 0 => self.series = (self.series + 1).min(n - 1),
+                    NavAction::Up if n > 0 => self.series = self.series.saturating_sub(cols),
+                    NavAction::Down if n > 0 => self.series = (self.series + cols).min(n - 1),
+                    NavAction::Search => {
                         self.reload(cx);
                         return true;
                     }
-                    "A" | "START" if n > 0 => {
+                    NavAction::Confirm | NavAction::Primary if n > 0 => {
                         self.open_series(self.series, cx);
                         return true;
                     }
@@ -602,22 +605,22 @@ impl EventsView {
             CareerScreen::Events => {
                 let n = self.list().len();
                 let cols = self.event_cols.max(1);
-                match name {
-                    "B" => {
+                match action {
+                    NavAction::Back => {
                         self.screen = CareerScreen::Series;
                         self.message = None;
                         cx.notify();
                         return true;
                     }
-                    "Y" => {
+                    NavAction::Search => {
                         self.reload(cx);
                         return true;
                     }
-                    "DPAD_LEFT" if n > 0 => self.selected = self.selected.saturating_sub(1),
-                    "DPAD_RIGHT" if n > 0 => self.selected = (self.selected + 1).min(n - 1),
-                    "DPAD_UP" if n > 0 => self.selected = self.selected.saturating_sub(cols),
-                    "DPAD_DOWN" if n > 0 => self.selected = (self.selected + cols).min(n - 1),
-                    "A" | "START" if n > 0 => {
+                    NavAction::Left if n > 0 => self.selected = self.selected.saturating_sub(1),
+                    NavAction::Right if n > 0 => self.selected = (self.selected + 1).min(n - 1),
+                    NavAction::Up if n > 0 => self.selected = self.selected.saturating_sub(cols),
+                    NavAction::Down if n > 0 => self.selected = (self.selected + cols).min(n - 1),
+                    NavAction::Confirm | NavAction::Primary if n > 0 => {
                         self.open_event(self.selected, cx);
                         return true;
                     }
@@ -627,27 +630,27 @@ impl EventsView {
                 true
             }
             CareerScreen::Detail => {
-                match name {
-                    "B" => {
+                match action {
+                    NavAction::Back => {
                         self.screen = CareerScreen::Events;
                         self.message = None;
                         cx.notify();
                         return true;
                     }
-                    "X" => {
+                    NavAction::Secondary => {
                         self.show_config = !self.show_config;
                         cx.notify();
                         return true;
                     }
-                    "DPAD_LEFT" => {
+                    NavAction::Left => {
                         self.step_event(-1, cx);
                         return true;
                     }
-                    "DPAD_RIGHT" => {
+                    NavAction::Right => {
                         self.step_event(1, cx);
                         return true;
                     }
-                    "A" | "START" => {
+                    NavAction::Confirm | NavAction::Primary => {
                         self.start(cx);
                         return true;
                     }

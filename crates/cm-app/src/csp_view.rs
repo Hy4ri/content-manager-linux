@@ -333,19 +333,22 @@ impl CspView {
 
     /// Gamepad/keyboard input. Returns `false` to let the app handle it (tab walking, Back).
     pub fn pad(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+        let Some(action) = crate::nav::from_pad(name) else {
+            return false;
+        };
         let Some(c) = self.cfg.as_ref() else {
             return false;
         };
-        if name == "START" {
+        if action == NavAction::Primary {
             self.save(cx);
             return true;
         }
-        if name == "X" && !c.dirty_files().is_empty() {
+        if action == NavAction::Secondary && !c.dirty_files().is_empty() {
             self.revert(cx);
             return true;
         }
         let Some(m) = self.open else {
-            if name == "Y" {
+            if action == NavAction::Search {
                 self.load(cx);
                 return true;
             }
@@ -354,12 +357,12 @@ impl CspView {
                 return false;
             }
             let cols = self.cols.max(1);
-            let next = match name {
-                "DPAD_LEFT" => self.focus.saturating_sub(1),
-                "DPAD_RIGHT" => (self.focus + 1).min(n - 1),
-                "DPAD_UP" => self.focus.saturating_sub(cols),
-                "DPAD_DOWN" => (self.focus + cols).min(n - 1),
-                "A" => {
+            let next = match action {
+                NavAction::Left => self.focus.saturating_sub(1),
+                NavAction::Right => (self.focus + 1).min(n - 1),
+                NavAction::Up => self.focus.saturating_sub(cols),
+                NavAction::Down => (self.focus + cols).min(n - 1),
+                NavAction::Confirm => {
                     self.open_module(self.focus.min(n - 1), cx);
                     return true;
                 }
@@ -374,16 +377,16 @@ impl CspView {
         let cur = rows
             .get(self.focus.min(rows.len().saturating_sub(1)))
             .copied();
-        match name {
-            "B" => {
+        match action {
+            NavAction::Back => {
                 self.close_module(cx);
                 true
             }
-            "DPAD_UP" | "DPAD_DOWN" => {
+            NavAction::Up | NavAction::Down => {
                 if rows.is_empty() {
                     return true;
                 }
-                self.focus = if name == "DPAD_UP" {
+                self.focus = if action == NavAction::Up {
                     self.focus.saturating_sub(1)
                 } else {
                     (self.focus + 1).min(rows.len() - 1)
@@ -392,13 +395,13 @@ impl CspView {
                 cx.notify();
                 true
             }
-            "DPAD_LEFT" | "DPAD_RIGHT" => {
+            NavAction::Left | NavAction::Right => {
                 if let Some(r) = cur {
-                    self.adjust(r, if name == "DPAD_LEFT" { -1 } else { 1 }, cx);
+                    self.adjust(r, if action == NavAction::Left { -1 } else { 1 }, cx);
                 }
                 true
             }
-            "A" => {
+            NavAction::Confirm => {
                 if let Some(r) = cur {
                     let toggle = self
                         .item(r)
