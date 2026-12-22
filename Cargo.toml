@@ -17,7 +17,8 @@ dirs = "6"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 sevenz-rust2 = { version = "0.25", default-features = false, features = ["bzip2", "deflate", "ppmd"] }
 unrar = "0.5.8"
-gpui = "0.2.2"
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
 unicode-segmentation = "1"
 
 [profile.release]

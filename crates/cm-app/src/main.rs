@@ -18,7 +18,7 @@ mod theme;
 mod widgets;
 
 use gpui::{
-    App, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, actions,
+    App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, actions,
     prelude::*, px, size,
 };
 
@@ -42,7 +42,7 @@ fn main() {
             None
         }
     };
-    Application::new().run(move |cx: &mut App| {
+    gpui_platform::application().run(move |cx: &mut App| {
         if let Some(runtime) = runtime {
             let pump = runtime.clone();
             let timer = cx.background_executor().clone();
@@ -62,7 +62,7 @@ fn main() {
         text_input::bind_keys(cx);
         cx.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -70,7 +70,7 @@ fn main() {
         .detach();
 
         let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
-        cx.open_window(
+        let open = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -86,12 +86,18 @@ fn main() {
                     let mut app = app::CmApp::new(cx);
                     #[cfg(target_os = "linux")]
                     app.start_pad_nav(window, cx);
-                    app.focus_root(window);
+                    app.focus_root(window, cx);
                     app
                 })
             },
-        )
-        .expect("failed to open window");
+        );
+        cx.spawn(async move |cx| {
+            if let Err(error) = open.await {
+                eprintln!("failed to open window: {error:#}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
         cx.activate(true);
     });
 }

@@ -14,7 +14,7 @@ use gpui::{
     AnyElement, App, Bounds, Context, Corners, Element, ElementId, Entity, EventEmitter,
     FocusHandle, Focusable, GlobalElementId, InspectorElementId, InteractiveElement, IntoElement,
     KeyDownEvent, KeyUpEvent, LayoutId, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollWheelEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent,
     Style, Styled, Task, Window, div, px,
 };
 use image::{Frame, ImageBuffer};
@@ -497,7 +497,7 @@ impl BrowserView {
         engine.mouse_move(x, y, true, mods);
     }
 
-    fn forward_scroll(&self, event: &ScrollWheelEvent) {
+    fn forward_scroll(&self, event: &ScrollEvent) {
         let Some(bounds) = self.current_bounds else {
             return;
         };
@@ -851,8 +851,8 @@ impl Render for BrowserView {
                 .track_focus(&self.focus_handle)
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, event: &MouseDownEvent, window, _cx| {
-                        window.focus(&this.focus_handle);
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        window.focus(&this.focus_handle, cx);
                         this.forward_mouse_down(
                             MouseButton::Left,
                             event.position,
@@ -863,8 +863,8 @@ impl Render for BrowserView {
                 )
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(|this, event: &MouseDownEvent, window, _cx| {
-                        window.focus(&this.focus_handle);
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        window.focus(&this.focus_handle, cx);
                         this.forward_mouse_down(
                             MouseButton::Right,
                             event.position,
@@ -875,8 +875,8 @@ impl Render for BrowserView {
                 )
                 .on_mouse_down(
                     MouseButton::Middle,
-                    cx.listener(|this, event: &MouseDownEvent, window, _cx| {
-                        window.focus(&this.focus_handle);
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        window.focus(&this.focus_handle, cx);
                         this.forward_mouse_down(
                             MouseButton::Middle,
                             event.position,
@@ -926,7 +926,7 @@ impl Render for BrowserView {
                         this.forward_mouse_leave(window);
                     }
                 }))
-                .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _window, _cx| {
+                .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, _cx| {
                     this.forward_scroll(event);
                 }))
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, _cx| {
@@ -994,13 +994,6 @@ struct BrowserViewportElement {
     on_layout: Box<dyn Fn(Bounds<Pixels>, f32, &mut App)>,
 }
 
-impl IntoElement for BrowserViewportElement {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for BrowserViewportElement {
     type RequestLayoutState = Style;
     type PrepaintState = Bounds<Pixels>;
@@ -1052,7 +1045,7 @@ impl Element for BrowserViewportElement {
         _cx: &mut App,
     ) {
         if let Some(image) = &self.image {
-            let _ = window.paint_image(bounds, Corners::default(), image.clone(), 0, false);
+            let _ = window.paint_image(bounds, bounds, Corners::default(), image.clone(), 0, false);
         }
         // Retire previous atlas entries only after painting their replacement.
         for image in self.retired_images.drain(..) {

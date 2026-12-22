@@ -20,7 +20,7 @@ use ac_core::online::{self, CarSlot, Details, JoinOutcome, LobbyBusy, Pinger, Se
 use ac_core::race::QuickDrive;
 use ac_core::settings::ProtonInputSettings;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FontWeight, Render, ScrollHandle,
+    AnyElement, App, ClickEvent, Context, Entity, EventEmitter, Focusable, FontWeight, Render, ScrollHandle,
     ScrollStrategy, SharedString, Stateful, UniformListScrollHandle, Window, div, prelude::*, px,
     uniform_list,
 };
@@ -842,7 +842,8 @@ impl OnlineView {
     fn open_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.adding = true;
         self.add_error = None;
-        self.address.read(cx).focus(window);
+        let h = self.address.read(cx).focus_handle(cx);
+        window.focus(&h, cx);
         cx.notify();
     }
 
@@ -1364,7 +1365,8 @@ impl OnlineView {
             }
             (NavAction::Search, _) => {
                 if !self.is_pad() {
-                    self.search.read(cx).focus(window);
+                    let h = self.search.read(cx).focus_handle(cx);
+                    window.focus(&h, cx);
                 } else {
                     // Next column at its default direction; A on a header flips it.
                     let at = self.sort().and_then(|(k, _)| Sort::ALL.iter().position(|s| *s == k));
@@ -1513,7 +1515,10 @@ impl OnlineView {
                 _ => {}
             },
             NavAction::Confirm => match car_at {
-                None if password && at == 0 => self.password.read(cx).focus(window),
+                None if password && at == 0 => {
+                    let h = self.password.read(cx).focus_handle(cx);
+                    window.focus(&h, cx);
+                }
                 None => {
                     new_view = Some(match view {
                         CarView::Cards => CarView::Details,
@@ -1918,7 +1923,7 @@ impl OnlineView {
                     range.map(|vis| this.render_row(vis, &cols, cx)).collect()
                 }),
             )
-            .track_scroll(self.scroll.clone())
+            .track_scroll(&self.scroll)
             .flex_1()
             .size_full();
             div()

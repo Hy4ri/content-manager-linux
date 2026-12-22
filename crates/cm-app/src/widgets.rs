@@ -231,6 +231,7 @@ pub fn focus_ring(el: Stateful<Div>, focused: bool) -> Stateful<Div> {
                 offset: point(px(0.), px(0.)),
                 blur_radius: px(6.),
                 spread_radius: px(2.),
+                inset: false,
             }])
     } else {
         el.border_2().border_color(transparent_black())
@@ -305,7 +306,7 @@ pub fn h_scroller(
     let bg: Hsla = bg.into();
     let edges = |h: &ScrollHandle| {
         let x = -f32::from(h.offset().x);
-        let max = f32::from(h.max_offset().width);
+        let max = f32::from(h.max_offset().x);
         (x > 1., x < max - 1.)
     };
     let shown = edges(handle);
@@ -334,7 +335,7 @@ pub fn h_scroller(
             .block_mouse_except_scroll()
             .on_click(move |_, window, _| {
                 let view = f32::from(h.bounds().size.width);
-                let max = f32::from(h.max_offset().width);
+                let max = f32::from(h.max_offset().x);
                 let step = (view - 2. * SCROLL_EDGE_W).max(view * 0.5);
                 let x = -f32::from(h.offset().x) + if at_left { -step } else { step };
                 h.set_offset(point(px(-x.clamp(0., max)), h.offset().y));

@@ -2674,7 +2674,7 @@ impl EventsView {
                     .collect()
             }),
         )
-        .track_scroll(self.scroll.clone())
+        .track_scroll(&self.scroll)
         .flex_1()
         .min_h_0();
 

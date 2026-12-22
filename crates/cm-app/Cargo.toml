@@ -14,6 +14,7 @@ ac-core = { path = "../ac-core" }
 anyhow.workspace = true
 serde_json.workspace = true
 gpui.workspace = true
+gpui_platform.workspace = true
 unicode-segmentation.workspace = true
 cef = "=151.3.0"
 # Match the Nix CEF runtime; cef's semver range otherwise selects a newer ABI.

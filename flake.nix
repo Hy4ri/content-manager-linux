@@ -72,7 +72,8 @@
                 startupWMClass = "cm-rs";
               };
 
-          cm-rs-src = pkgs.rustPlatform.buildRustPackage {
+          # GPUI 0.3.0 requires Rust 1.100+ (e.g. trim_prefix in gpui-macros).
+          cm-rs-src = pkgs.rustPackages_1_100.rustPlatform.buildRustPackage {
             pname = "cm-rs";
             version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
 
@@ -214,7 +215,9 @@
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
           inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.cm-rs-src ];
-          packages = with pkgs; [ cargo rustc clippy rustfmt rust-analyzer ];
+          packages =
+            (with pkgs.rustPackages_1_100; [ cargo rustc clippy rustfmt ])
+            ++ [ pkgs.rust-analyzer ];
           # Same dlopen'd libraries as the wrapped binary, so `cargo run` works.
           LD_LIBRARY_PATH =
             (pkgs.lib.makeLibraryPath (
@@ -232,7 +235,7 @@
             + ":${self.packages.${pkgs.stdenv.hostPlatform.system}.cef-runtime}";
           CEF_PATH = "${self.packages.${pkgs.stdenv.hostPlatform.system}.cef-runtime}";
           CM_RS_CEF_PATH = "${self.packages.${pkgs.stdenv.hostPlatform.system}.cef-runtime}";
-          RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+          RUST_SRC_PATH = "${pkgs.rustPackages_1_100.rustPlatform.rustLibSrc}";
         };
       });
 
