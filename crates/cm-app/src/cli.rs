@@ -12,6 +12,7 @@ With no command, opens the GUI.
   acd unpack <data.acd> [out_dir]   decrypt data.acd (default: <car>/data)
   acd pack <data_dir> [data.acd]    encrypt a data folder (default: <car>/data.acd)
   list cars|tracks|events [ac_root]        list installed content
+  check [cars|tracks] [ac_root]            detect missing items in cars/tracks
   install <mod.zip|7z|rar> [ac_root] install cars/tracks from an archive
   online list [count]               busiest lobby servers with ping
   online info <host:http_port>      one server: session, cars, free slots
@@ -116,6 +117,71 @@ fn root(arg: Option<&&str>) -> anyhow::Result<PathBuf> {
     configured.or_else(paths::find_ac_root).ok_or_else(|| anyhow::anyhow!("Assetto Corsa not found; pass its folder"))
 }
 
+fn check_content(args: &[&str]) -> anyhow::Result<()> {
+    let (check_cars, check_tracks, ac_arg) = match args {
+        ["cars", rest @ ..] => (true, false, rest.first()),
+        ["tracks", rest @ ..] => (false, true, rest.first()),
+        [other, ..] => (true, true, Some(other)),
+        [] => (true, true, None),
+    };
+    let r = root(ac_arg)?;
+    let mut checked_cars = 0usize;
+    let mut checked_tracks = 0usize;
+    let mut affected = 0usize;
+    let mut total_errors = 0usize;
+    let mut total_warnings = 0usize;
+
+    if check_cars {
+        let cars = content::scan_cars(&r);
+        checked_cars = cars.len();
+        for car in &cars {
+            if car.health.is_ok() {
+                continue;
+            }
+            affected += 1;
+            total_errors += car.health.error_count();
+            total_warnings += car.health.warning_count();
+            println!("[CAR] {} ({}) - {}", car.name, car.id, car.health.summary());
+            for issue in &car.health.issues {
+                println!("  {:<8} {:<26} {}", issue.severity.label().to_uppercase(), issue.item, issue.detail);
+            }
+        }
+    }
+
+    if check_tracks {
+        let tracks = content::track_entries(&content::scan_tracks(&r));
+        checked_tracks = tracks.len();
+        for entry in &tracks {
+            if entry.layout.health.is_ok() {
+                continue;
+            }
+            affected += 1;
+            total_errors += entry.layout.health.error_count();
+            total_warnings += entry.layout.health.warning_count();
+            println!("[TRACK] {} ({}) - {}", entry.layout.name, entry.key(), entry.layout.health.summary());
+            for issue in &entry.layout.health.issues {
+                println!("  {:<8} {:<26} {}", issue.severity.label().to_uppercase(), issue.item, issue.detail);
+            }
+        }
+    }
+
+    let mut scope = Vec::new();
+    if check_cars {
+        scope.push(format!("{checked_cars} cars"));
+    }
+    if check_tracks {
+        scope.push(format!("{checked_tracks} track layouts"));
+    }
+    println!(
+        "Checked {}: {} with issues ({} critical, {} warnings)",
+        scope.join(", "),
+        affected,
+        total_errors,
+        total_warnings
+    );
+    Ok(())
+}
+
 pub fn run(args: &[String]) -> i32 {
     match run_inner(args) {
         Ok(()) => 0,
@@ -172,6 +238,7 @@ fn run_inner(args: &[String]) -> anyhow::Result<()> {
             for error in &catalog.errors { eprintln!("{error}"); }
             anyhow::ensure!(catalog.errors.is_empty(), "Catalog contains unreadable events");
         }
+        ["check", rest @ ..] => check_content(rest)?,
         ["install", zip, rest @ ..] => {
             let r = root(rest.first())?;
             let zip = Path::new(zip);

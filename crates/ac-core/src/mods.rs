@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::content::{self, natural_cmp};
+use crate::health::{self, HealthReport, ScanContext};
 use crate::install::{Item, Kind};
 
 const MANIFEST_FILE: &str = ".cm-rs-mods.json";
@@ -262,6 +263,7 @@ pub struct InstalledMod {
     /// Unix timestamp in seconds (from manifest, or directory mtime fallback).
     pub installed_at: u64,
     pub search_text: String,
+    pub health: HealthReport,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -418,11 +420,9 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn inspect_car(dir: &Path, enabled: bool, manifest: &Manifest) -> Option<InstalledMod> {
-    let car = content::load_car(dir);
-    if !car.has_data_acd && !car.has_data_dir && !dir.join("ui").join("ui_car.json").is_file() {
-        return None;
-    }
+fn inspect_car(dir: &Path, enabled: bool, manifest: &Manifest, ctx: &ScanContext) -> Option<InstalledMod> {
+    let _ = fs::read_dir(dir).ok().and_then(|mut rd| rd.next())?;
+    let car = content::load_car_with_ctx(dir, ctx);
     let key = manifest_key(Kind::Car, &car.id);
     let entry = manifest.entries.get(&key);
     let stock = is_stock(Kind::Car, &car.id);
@@ -449,12 +449,13 @@ fn inspect_car(dir: &Path, enabled: bool, manifest: &Manifest) -> Option<Install
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let search_text = format!(
-        "{} {} {} {} {}",
+        "{} {} {} {} {} {}",
         car.name,
         car.id,
         brand.as_deref().unwrap_or(""),
         author.as_deref().unwrap_or(""),
-        archive_name.as_deref().unwrap_or("")
+        archive_name.as_deref().unwrap_or(""),
+        car.health.search_text(),
     )
     .to_lowercase();
     Some(InstalledMod {
@@ -472,14 +473,14 @@ fn inspect_car(dir: &Path, enabled: bool, manifest: &Manifest) -> Option<Install
         archive_name,
         installed_at,
         search_text,
+        health: car.health,
     })
 }
 
 fn inspect_track(dir: &Path, enabled: bool, manifest: &Manifest) -> Option<InstalledMod> {
+    let _ = fs::read_dir(dir).ok().and_then(|mut rd| rd.next())?;
     let track = content::load_track(dir);
-    if track.layouts.is_empty() && !dir.join("ui").is_dir() {
-        return None;
-    }
+    let health = health::check_track(dir, &track.id);
     let key = manifest_key(Kind::Track, &track.id);
     let entry = manifest.entries.get(&key);
     let stock = is_stock(Kind::Track, &track.id);
@@ -504,12 +505,13 @@ fn inspect_track(dir: &Path, enabled: bool, manifest: &Manifest) -> Option<Insta
     let preview = first.and_then(|l| l.preview.clone().or_else(|| l.outline.clone()));
     let author = read_track_author(dir);
     let search_text = format!(
-        "{} {} {} {} {}",
+        "{} {} {} {} {} {}",
         name,
         track.id,
         country.as_deref().unwrap_or(""),
         author.as_deref().unwrap_or(""),
-        archive_name.as_deref().unwrap_or("")
+        archive_name.as_deref().unwrap_or(""),
+        health.search_text(),
     )
     .to_lowercase();
     Some(InstalledMod {
@@ -527,6 +529,7 @@ fn inspect_track(dir: &Path, enabled: bool, manifest: &Manifest) -> Option<Insta
         archive_name,
         installed_at,
         search_text,
+        health,
     })
 }
 
@@ -557,14 +560,15 @@ pub fn scan(ac_root: &Path) -> ScanResult {
         Ok(m) => (m, None),
         Err(e) => (Manifest::default(), Some(format!("Mod manifest error: {e:#}"))),
     };
+    let ctx = ScanContext::load(ac_root);
     let mut items = Vec::new();
     for dir in subdirs(&enabled_parent(ac_root, Kind::Car)) {
-        if let Some(m) = inspect_car(&dir, true, &manifest) {
+        if let Some(m) = inspect_car(&dir, true, &manifest, &ctx) {
             items.push(m);
         }
     }
     for dir in subdirs(&disabled_parent(ac_root, Kind::Car)) {
-        if let Some(m) = inspect_car(&dir, false, &manifest) {
+        if let Some(m) = inspect_car(&dir, false, &manifest, &ctx) {
             items.push(m);
         }
     }

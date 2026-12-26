@@ -8,6 +8,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::ai_line::{self, RacingLine};
+use crate::health::{self, HealthReport, ScanContext};
 use crate::ini::IniFile;
 use crate::json;
 
@@ -42,6 +43,8 @@ pub struct Car {
     pub has_data_dir: bool,
     /// Set when ui_car.json was missing or unreadable.
     pub ui_error: Option<String>,
+    /// Missing or broken files detected inside this car folder.
+    pub health: HealthReport,
 }
 
 impl Car {
@@ -68,6 +71,11 @@ impl Car {
             s.push(' ');
             s.push_str(t);
         }
+        let health = self.health.search_text();
+        if !health.is_empty() {
+            s.push(' ');
+            s.push_str(&health);
+        }
         s.to_lowercase()
     }
 }
@@ -87,6 +95,8 @@ pub struct TrackLayout {
     pub outline: Option<PathBuf>,
     /// AI racing line from `ai/fast_lane.ai`, drawn instead of `outline` when present.
     pub racing_line: Option<Arc<RacingLine>>,
+    /// Missing or broken files detected inside this track layout.
+    pub health: HealthReport,
 }
 
 #[derive(Debug, Clone)]
@@ -113,11 +123,12 @@ impl TrackEntry {
 
     pub fn search_text(&self) -> String {
         format!(
-            "{} {} {} {}",
+            "{} {} {} {} {}",
             self.key(),
             self.layout.name,
             self.layout.country.as_deref().unwrap_or(""),
-            self.layout.city.as_deref().unwrap_or("")
+            self.layout.city.as_deref().unwrap_or(""),
+            self.layout.health.search_text()
         )
         .to_lowercase()
     }
@@ -238,6 +249,16 @@ fn load_skin(dir: PathBuf) -> Skin {
 }
 
 pub fn load_car(dir: &Path) -> Car {
+    let ctx = dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .map(ScanContext::load)
+        .unwrap_or_default();
+    load_car_with_ctx(dir, &ctx)
+}
+
+pub fn load_car_with_ctx(dir: &Path, ctx: &ScanContext) -> Car {
     let id = dir_name(dir);
     let ui_path = dir.join("ui").join("ui_car.json");
     let (ui, ui_error) = match json::parse_file(&ui_path) {
@@ -264,6 +285,8 @@ pub fn load_car(dir: &Path) -> Car {
     let mut skins: Vec<Skin> = subdirs(&dir.join("skins")).into_iter().map(load_skin).collect();
     skins.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.to_lowercase().cmp(&b.id.to_lowercase())));
 
+    let health = health::check_car(dir, &id, ctx);
+
     Car {
         name: get("name").unwrap_or_else(|| id.clone()),
         brand: get("brand"),
@@ -279,30 +302,44 @@ pub fn load_car(dir: &Path) -> Car {
         has_data_acd: dir.join("data.acd").is_file(),
         has_data_dir: dir.join("data").is_dir(),
         ui_error,
+        health,
         id,
         dir: dir.to_path_buf(),
     }
 }
 
-/// Drivable cars. Folders with neither `data.acd` nor `data/` (placeholders
-/// for DLC that isn't owned) are skipped.
+fn dir_has_any_entry(dir: &Path) -> bool {
+    fs::read_dir(dir).ok().and_then(|mut rd| rd.next()).is_some()
+}
+
+/// Installed cars. Completely empty folders (placeholders for unowned Steam DLC)
+/// are skipped, while partial/broken car mods with missing `data.acd` are kept so
+/// their missing items can be inspected.
 pub fn scan_cars(ac_root: &Path) -> Vec<Car> {
+    let ctx = ScanContext::load(ac_root);
     let mut cars: Vec<Car> = subdirs(&ac_root.join("content").join("cars"))
         .iter()
-        .map(|d| load_car(d))
-        .filter(|c| c.has_data_acd || c.has_data_dir)
+        .filter(|d| dir_has_any_entry(d))
+        .map(|d| load_car_with_ctx(d, &ctx))
         .collect();
     cars.sort_by(|a, b| natural_cmp(&a.name, &b.name));
     cars
 }
 
-fn load_layout(track_id: &str, ui_dir: &Path, ai_dir: &Path, layout_id: Option<String>) -> Option<TrackLayout> {
+fn load_layout(
+    track_dir: &Path,
+    track_id: &str,
+    ui_dir: &Path,
+    ai_dir: &Path,
+    layout_id: Option<String>,
+) -> Option<TrackLayout> {
     let ui_json = ui_dir.join("ui_track.json");
     if !ui_json.is_file() {
         return None;
     }
     let v = json::parse_file(&ui_json).ok();
     let get = |k: &str| v.as_ref().and_then(|v| json::text(v, k));
+    let health = health::check_track_layout(track_dir, track_id, layout_id.as_deref());
     Some(TrackLayout {
         name: get("name").unwrap_or_else(|| match &layout_id {
             Some(l) => format!("{track_id} ({l})"),
@@ -317,6 +354,7 @@ fn load_layout(track_id: &str, ui_dir: &Path, ai_dir: &Path, layout_id: Option<S
         preview: existing(ui_dir.join("preview.png")),
         outline: existing(ui_dir.join("outline.png")),
         racing_line: ai_line::read(&ai_dir.join("fast_lane.ai")).map(Arc::new),
+        health,
         layout_id,
     })
 }
@@ -325,7 +363,7 @@ pub fn load_track(dir: &Path) -> Track {
     let id = dir_name(dir);
     let ui = dir.join("ui");
     let mut layouts = Vec::new();
-    if let Some(l) = load_layout(&id, &ui, &dir.join("ai"), None) {
+    if let Some(l) = load_layout(dir, &id, &ui, &dir.join("ai"), None) {
         layouts.push(l);
     }
     // Multi-layout tracks keep one ui folder per layout; the layout must also
@@ -335,9 +373,26 @@ pub fn load_track(dir: &Path) -> Track {
         if !dir.join(&layout_id).is_dir() {
             continue;
         }
-        if let Some(l) = load_layout(&id, &sub, &dir.join(&layout_id).join("ai"), Some(layout_id)) {
+        if let Some(l) = load_layout(dir, &id, &sub, &dir.join(&layout_id).join("ai"), Some(layout_id)) {
             layouts.push(l);
         }
+    }
+    // Keep non-empty broken tracks that are missing ui_track.json so users can spot and inspect them.
+    if layouts.is_empty() && dir_has_any_entry(dir) {
+        layouts.push(TrackLayout {
+            layout_id: None,
+            name: id.clone(),
+            description: None,
+            country: None,
+            city: None,
+            length: None,
+            pitboxes: None,
+            tags: Vec::new(),
+            preview: existing(ui.join("preview.png")),
+            outline: existing(ui.join("outline.png")),
+            racing_line: ai_line::read(&dir.join("ai").join("fast_lane.ai")).map(Arc::new),
+            health: health::check_track_layout(dir, &id, None),
+        });
     }
     Track { id, dir: dir.to_path_buf(), layouts }
 }

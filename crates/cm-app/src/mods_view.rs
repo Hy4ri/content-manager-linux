@@ -44,6 +44,7 @@ enum ModFilter {
     Cars,
     Tracks,
     Disabled,
+    Issues,
 }
 
 impl ModFilter {
@@ -53,6 +54,7 @@ impl ModFilter {
             Self::Cars => "Cars",
             Self::Tracks => "Tracks",
             Self::Disabled => "Disabled",
+            Self::Issues => "Issues",
         }
     }
 }
@@ -201,6 +203,7 @@ impl ModsView {
                     ModFilter::Cars => m.kind == Kind::Car,
                     ModFilter::Tracks => m.kind == Kind::Track,
                     ModFilter::Disabled => !m.enabled,
+                    ModFilter::Issues => !m.health.is_ok(),
                 };
                 if !filter_ok {
                     return false;
@@ -388,7 +391,13 @@ impl ModsView {
                 false
             }
             NavAction::Left | NavAction::Right | NavAction::Secondary => {
-                let filters = [ModFilter::All, ModFilter::Cars, ModFilter::Tracks, ModFilter::Disabled];
+                let filters = [
+                    ModFilter::All,
+                    ModFilter::Cars,
+                    ModFilter::Tracks,
+                    ModFilter::Disabled,
+                    ModFilter::Issues,
+                ];
                 let at = filters.iter().position(|&f| f == self.filter).unwrap_or(0);
                 let next = if action == NavAction::Left {
                     (at + filters.len() - 1) % filters.len()
@@ -491,6 +500,15 @@ impl ModsView {
             meta_parts.push(archive.clone());
         }
         let meta_line: SharedString = meta_parts.join(" · ").into();
+        let issue_preview = m.health.missing_preview(2);
+        let health_badge = m.health.short_label().map(|lbl| {
+            let tone = if m.health.has_errors() {
+                BadgeTone::Warn
+            } else {
+                BadgeTone::Neutral
+            };
+            (lbl, tone)
+        });
 
         let mut actions = div().flex().items_center().gap_2().flex_shrink_0();
         if confirming {
@@ -616,7 +634,8 @@ impl ModsView {
                             })
                             .when(is_stock, |d| {
                                 d.child(badge("Kunos", BadgeTone::Neutral))
-                            }),
+                            })
+                            .when_some(health_badge, |d, (lbl, tone)| d.child(badge(lbl, tone))),
                     )
                     .child(
                         div()
@@ -625,7 +644,21 @@ impl ModsView {
                             .text_color(theme::muted())
                             .truncate()
                             .child(meta_line),
-                    ),
+                    )
+                    .when_some(issue_preview, |d, preview| {
+                        d.child(
+                            div()
+                                .w(px(text_max_w))
+                                .text_xs()
+                                .text_color(if m.health.has_errors() {
+                                    theme::error()
+                                } else {
+                                    theme::muted()
+                                })
+                                .truncate()
+                                .child(preview),
+                        )
+                    }),
             )
             .child(actions);
 
@@ -739,6 +772,12 @@ impl Render for ModsView {
                     ),
             );
 
+        let issues_count = self
+            .items
+            .iter()
+            .filter(|m| (self.show_stock || m.origin != ModOrigin::Stock || !m.enabled) && !m.health.is_ok())
+            .count();
+
         let toolbar = panel()
             .flex()
             .items_center()
@@ -751,11 +790,17 @@ impl Render for ModsView {
                     ModFilter::Cars,
                     ModFilter::Tracks,
                     ModFilter::Disabled,
+                    ModFilter::Issues,
                 ]
                 .into_iter()
                 .enumerate()
                 .map(|(i, f)| {
-                    chip(("mod-filter", i), f.label(), self.filter == f).on_click(
+                    let lbl: SharedString = if f == ModFilter::Issues && issues_count > 0 {
+                        format!("Issues ({issues_count})").into()
+                    } else {
+                        f.label().into()
+                    };
+                    chip(("mod-filter", i), lbl, self.filter == f).on_click(
                         cx.listener(move |this, _, _, cx| {
                             this.filter = f;
                             this.confirm_delete = None;

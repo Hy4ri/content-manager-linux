@@ -16,6 +16,7 @@ pub mod events;
 pub mod game_cfg;
 #[cfg(target_os = "linux")]
 pub mod gamepad;
+pub mod health;
 pub mod ini;
 pub mod install;
 pub mod json;
