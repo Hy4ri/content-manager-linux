@@ -4,12 +4,12 @@ use std::time::Duration;
 
 use ac_core::bookmarks::Bookmark;
 use ac_core::browser_session::BrowserSession;
-use gpui::{Context, Entity, EventEmitter, Render, ScrollHandle, Task, Window, div, prelude::*, px};
+use gpui::{Context, Entity, EventEmitter, FontWeight, Render, ScrollHandle, Task, Window, div, prelude::*, px};
 
 use crate::browser_view::{BrowserView, DEFAULT_BROWSER_URL, PreviewDownload};
 use crate::{
-    theme,
-    widgets::{button, h_scroller},
+    icons, theme,
+    widgets::{SwitchSubTab, chip, h_scroller, icon_button, sub_tabs},
 };
 
 struct Tab {
@@ -29,6 +29,7 @@ pub struct BrowserTabs {
 }
 
 impl EventEmitter<PreviewDownload> for BrowserTabs {}
+impl EventEmitter<SwitchSubTab> for BrowserTabs {}
 
 impl BrowserTabs {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -201,15 +202,15 @@ impl Render for BrowserTabs {
                     .flex()
                     .items_center()
                     .flex_shrink_0()
-                    .rounded_sm()
+                    .rounded(px(theme::RADIUS_SM))
                     .bg(if i == self.selected {
-                        theme::panel_hover()
+                        theme::active_pill()
                     } else {
-                        theme::panel()
+                        theme::raised()
                     })
                     .border_1()
                     .border_color(if i == self.selected {
-                        theme::accent()
+                        theme::active_pill_border()
                     } else {
                         theme::border()
                     })
@@ -217,9 +218,13 @@ impl Render for BrowserTabs {
                         div()
                             .id(("browser-tab", tab.id))
                             .w(px(160.))
-                            .px_2()
-                            .py_1()
-                            .text_sm()
+                            .px_2p5()
+                            .py_1p5()
+                            .text_xs()
+                            .when(i == self.selected, |d| {
+                                d.font_weight(FontWeight::SEMIBOLD).text_color(theme::text())
+                            })
+                            .when(i != self.selected, |d| d.text_color(theme::muted()))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
@@ -228,11 +233,40 @@ impl Render for BrowserTabs {
                             .on_click(cx.listener(move |this, _, _, cx| this.select(i, cx))),
                     )
                     // Sibling controls: closing a tab must not also select it.
-                    .child(button(("browser-tab-close", tab.id), "×").on_click(
-                        cx.listener(move |this, _, window, cx| this.close_tab(i, window, cx)),
-                    ))
+                    .child(
+                        div()
+                            .id(("browser-tab-close", tab.id))
+                            .role(gpui::Role::Button)
+                            .aria_label("Close tab")
+                            .size(px(26.))
+                            .mr_0p5()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .text_color(theme::muted())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::overlay()).text_color(theme::text()))
+                            .child(icons::icon(icons::CLOSE, 12.).text_color(theme::muted()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.close_tab(i, window, cx)
+                            })),
+                    )
             })
             .collect::<Vec<_>>();
+
+        let mods_sub_tabs = sub_tabs(
+            ["Get mods", "Install", "Installed"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, lbl)| {
+                    chip(("browser-subtab", i), lbl, i == 0)
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(SwitchSubTab(i))))
+                })
+                .collect(),
+            None,
+            None,
+        );
 
         div()
             .flex()
@@ -243,26 +277,35 @@ impl Render for BrowserTabs {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .p_2()
+                    .gap_2p5()
+                    .px_3()
+                    .py_1p5()
                     .flex_shrink_0()
-                    .bg(theme::panel())
+                    .bg(theme::surface())
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .child(mods_sub_tabs)
+                    .child(div().w(px(1.)).h(px(20.)).bg(theme::divider()))
                     .child(
                         h_scroller(
                             "browser-tabs-edge",
                             &self.strip,
-                            theme::panel(),
+                            theme::surface(),
                             div()
                                 .id("browser-tabs")
                                 .flex()
-                                .gap_2()
+                                .gap_1p5()
                                 .children(tabs),
                         )
                         .flex_1(),
                     )
-                    .child(button("browser-new-tab", "+").on_click(cx.listener(
-                        |this, _, window, cx| this.add_tab(DEFAULT_BROWSER_URL, window, cx),
-                    ))),
+                    .child(
+                        icon_button("browser-new-tab", icons::PLUS, "New tab").on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.add_tab(DEFAULT_BROWSER_URL, window, cx)
+                            }),
+                        ),
+                    ),
             )
             .when_some(self.session_error.clone(), |d, error| {
                 d.child(

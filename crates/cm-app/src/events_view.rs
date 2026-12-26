@@ -14,12 +14,13 @@ use gpui::{
 };
 
 use crate::{
+    icons,
     nav::{InputDevice, NavAction, PadKind},
     text_input::TextInput,
     theme,
     widgets::{
-        button, button_pad, chip, field, focus_ring, h_scroller, panel, picture, primary_button_pad,
-        section_title,
+        BadgeTone, button, button_icon_pad, button_pad, chip, field, focus_ring_card, h_scroller,
+        panel, picture, section_title,
     },
 };
 
@@ -232,6 +233,9 @@ fn series_icon(series: &Series, side: f32, locked: bool) -> Div {
         )
     }
 }
+
+/// Primary CTA state exposed to the global footer bar: `(label, enabled, optional_status)`.
+pub type EventPrimary = (gpui::SharedString, bool, Option<(gpui::SharedString, bool)>);
 
 impl EventsView {
     pub fn new(
@@ -662,7 +666,54 @@ impl EventsView {
         }
     }
 
-    fn start(&mut self, cx: &mut Context<Self>) {
+    /// Primary CTA state for the global unified footer bar.
+    ///
+    /// Returns `(button_label, enabled, optional_status_override)` on screens that launch an event.
+    pub fn primary(&self) -> Option<EventPrimary> {
+        let label: gpui::SharedString = if self.running {
+            "Game running…".into()
+        } else {
+            "Start event".into()
+        };
+        if !self.career {
+            let unavailable = self
+                .current_event()
+                .and_then(|e| events::available(&self.root, e, None).err())
+                .map(|e| format!("Missing content: {e:#}"));
+            let blocked = self.running
+                || self.loading
+                || self.error.is_some()
+                || self.current_event().is_none();
+            let enabled = !(blocked || unavailable.is_some());
+            let status = unavailable.map(|u| (u.into(), true));
+            return Some((label, enabled, status));
+        }
+        if self.screen != CareerScreen::Detail {
+            return None;
+        }
+        let series = self.current_series()?;
+        let e = self.current_event()?;
+        let p = self.progress.get(&e.id);
+        let unavailable = events::available(&self.root, e, Some(series))
+            .err()
+            .map(|err| format!("Missing content: {err:#}"));
+        let ev_unlocked = series.event_unlocked(self.selected, &self.catalog, &self.progress);
+        let already_scored = series.championship() && p.last_position.is_some();
+        let blocked = self.running || self.loading || self.error.is_some() || !ev_unlocked;
+        let enabled = !(blocked || unavailable.is_some() || already_scored);
+        let status = if already_scored {
+            Some(("Round scored. Restart championship to replay.".into(), false))
+        } else if let Some(err) = unavailable {
+            Some((err.into(), true))
+        } else if !ev_unlocked {
+            Some(("Complete the previous round to unlock.".into(), false))
+        } else {
+            None
+        };
+        Some((label, enabled, status))
+    }
+
+    pub fn start(&mut self, cx: &mut Context<Self>) {
         if self.running || self.loading || self.error.is_some() {
             return;
         }
@@ -890,7 +941,7 @@ impl EventsView {
                     line(m, main_w - 32.)
                         .px_6()
                         .py_2()
-                        .text_color(theme::accent()),
+                        .text_color(theme::accent_text()),
                 )
             })
             .when(!self.catalog.errors.is_empty(), |d| {
@@ -986,14 +1037,14 @@ impl EventsView {
                 let completed = s.completed(&self.progress);
                 let counts = s.medal_counts(&self.progress);
                 let req = self.requirement_names(s);
-                let focused = i == self.series;
+                let focused = self.input_device.shows_focus() && i == self.series;
 
                 let status_pill = if !unlocked {
-                    badge("LOCKED", theme::faint(), theme::raised())
+                    crate::widgets::badge("LOCKED", BadgeTone::Neutral)
                 } else if completed {
-                    badge("COMPLETE", theme::on_accent(), theme::ok())
+                    crate::widgets::badge("COMPLETE", BadgeTone::Ok)
                 } else if s.championship() {
-                    badge("CHAMPIONSHIP", theme::muted(), theme::raised())
+                    crate::widgets::badge("CHAMPIONSHIP", BadgeTone::Neutral)
                 } else {
                     badge("OPEN", theme::text(), theme::raised())
                 };
@@ -1041,17 +1092,17 @@ impl EventsView {
                     .rounded(px(theme::RADIUS_MD))
                     .flex()
                     .flex_col()
+                    .justify_between()
                     .gap_3()
                     .when(unlocked, |d| {
                         d.bg(theme::surface())
                             .cursor_pointer()
-                            .hover(|st| st.bg(theme::raised()))
+                            .hover(|st| st.bg(theme::raised()).border_color(theme::border_strong()))
                     })
                     .when(!unlocked, |d| {
-                        d.bg(theme::bg())
+                        d.bg(theme::surface())
                             .border_1()
                             .border_color(theme::border())
-                            .opacity(0.42)
                     })
                     .child(
                         div()
@@ -1108,6 +1159,7 @@ impl EventsView {
                                 div()
                                     .w(px(card_w - 28.))
                                     .text_xs()
+                                    .line_clamp(2)
                                     .text_color(if unlocked {
                                         theme::muted()
                                     } else {
@@ -1145,7 +1197,7 @@ impl EventsView {
                     }));
 
                 let card = if unlocked {
-                    focus_ring(base, focused)
+                    focus_ring_card(base, focused)
                 } else {
                     base
                 };
@@ -1193,14 +1245,19 @@ impl EventsView {
                             ),
                     )
                     .child(
-                        button_pad("events-refresh", "Refresh", self.pad_label(NavAction::Search))
-                            .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                        button_icon_pad(
+                            "events-refresh",
+                            icons::REFRESH,
+                            "Refresh",
+                            self.pad_label(NavAction::Search),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                     ),
             )
             .child(
                 line(events::import_notice(), main_w - 48.)
                     .px_6()
-                    .py_1()
+                    .py_2()
                     .text_color(theme::faint())
                     .text_xs(),
             )
@@ -1255,7 +1312,7 @@ impl EventsView {
                 div()
                     .text_base()
                     .font_weight(FontWeight::BOLD)
-                    .text_color(theme::accent())
+                    .text_color(theme::accent_text())
                     .child(format!("Goal: {}", series.goal_summary())),
             )
             .child(if series.championship() {
@@ -1316,7 +1373,13 @@ impl EventsView {
                             .items_center()
                             .gap_3()
                             .child(
-                                button_pad("career-back-series", "← All Series", self.pad_label(NavAction::Back)).on_click(
+                                button_icon_pad(
+                                    "career-back-series",
+                                    icons::ARROW_LEFT,
+                                    "All Series",
+                                    self.pad_label(NavAction::Back),
+                                )
+                                .on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.screen = CareerScreen::Series;
                                         this.message = None;
@@ -1347,10 +1410,9 @@ impl EventsView {
                                                     .child(series.name.clone()),
                                             )
                                             .when(completed, |d| {
-                                                d.child(badge(
+                                                d.child(crate::widgets::badge(
                                                     "COMPLETE",
-                                                    theme::on_accent(),
-                                                    theme::ok(),
+                                                    BadgeTone::Ok,
                                                 ))
                                             }),
                                     )
@@ -1391,8 +1453,13 @@ impl EventsView {
                                         )
                                     })
                                     .child(
-                                        button_pad("events-refresh", "Refresh", self.pad_label(NavAction::Search))
-                                            .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                                        button_icon_pad(
+                                            "events-refresh",
+                                            icons::REFRESH,
+                                            "Refresh",
+                                            self.pad_label(NavAction::Search),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                                     ),
                             ),
                     ),
@@ -1440,9 +1507,9 @@ impl EventsView {
                     badge("LOCKED", theme::faint(), theme::raised())
                 } else if series.championship() {
                     if let Some(pos) = p.last_position {
-                        badge(format!("P{pos}"), theme::on_accent(), theme::ok())
+                        crate::widgets::badge(format!("P{pos}"), BadgeTone::Ok)
                     } else {
-                        badge("NEXT ROUND", theme::on_accent(), theme::accent())
+                        badge("NEXT ROUND", theme::accent_text(), theme::accent_soft())
                     }
                 } else if p.medal > 0 {
                     badge(
@@ -1579,7 +1646,7 @@ impl EventsView {
                     }));
 
                 let card = if ev_unlocked {
-                    focus_ring(base, self.input_device.shows_focus() && i == self.selected)
+                    focus_ring_card(base, self.input_device.shows_focus() && i == self.selected)
                 } else {
                     base
                 };
@@ -1662,10 +1729,10 @@ impl EventsView {
                 .border_1()
                 .text_xs()
                 .when(active, |d| {
-                    d.bg(theme::accent())
-                        .border_color(theme::accent())
-                        .text_color(theme::on_accent())
-                        .font_weight(FontWeight::BOLD)
+                    d.bg(theme::active_pill())
+                        .border_color(theme::active_pill_border())
+                        .text_color(theme::text())
+                        .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
                 })
                 .when(!active && unlocked, |d| {
@@ -1726,7 +1793,7 @@ impl EventsView {
         };
         let status_pill = if series.championship() {
             p.last_position
-                .map(|pos| badge(format!("P{pos}"), theme::on_accent(), theme::ok()))
+                .map(|pos| crate::widgets::badge(format!("P{pos}"), BadgeTone::Ok))
         } else if p.medal > 0 {
             Some(badge(
                 medal(p.medal).to_uppercase(),
@@ -1970,7 +2037,7 @@ impl EventsView {
                             .child(
                                 line(format!("Goal: {}", series.goal_summary()), half_w - 16.)
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(theme::accent()),
+                                    .text_color(theme::accent_text()),
                             )
                             .when(!series.championship(), |d| {
                                 d.child(
@@ -2080,7 +2147,9 @@ impl EventsView {
                 .child(section_title("Event configuration (event.ini)"));
             for sec in e.ini.sections() {
                 config = config.child(
-                    line(format!("[{}]", sec.name), avail_w - 32.).text_color(theme::accent()),
+                    line(format!("[{}]", sec.name), avail_w - 32.)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::accent_text()),
                 );
                 for (k, v) in sec.entries() {
                     config = config.child(
@@ -2092,57 +2161,6 @@ impl EventsView {
             }
             body_grid = body_grid.child(config);
         }
-
-        // Footer launch bar
-        let unavailable = events::available(&self.root, &e, Some(&series))
-            .err()
-            .map(|err| format!("Missing content: {err:#}"));
-        let ev_unlocked = series.event_unlocked(self.selected, &self.catalog, &self.progress);
-        let already_scored = series.championship() && p.last_position.is_some();
-        let blocked = self.running || self.loading || self.error.is_some() || !ev_unlocked;
-        let disabled = blocked || unavailable.is_some() || already_scored;
-
-        let footer = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .px_6()
-            .py_3()
-            .flex_shrink_0()
-            .border_t_1()
-            .border_color(theme::border())
-            .bg(theme::surface())
-            .child(
-                line(
-                    if already_scored {
-                        "Round scored. Restart championship to replay.".into()
-                    } else if let Some(err) = unavailable {
-                        err
-                    } else if !ev_unlocked {
-                        "Complete the previous round to unlock.".into()
-                    } else {
-                        "D-pad Left/Right: prev/next · A / Start: launch · B: events".into()
-                    },
-                    (main_w - 260.).max(180.),
-                )
-                .text_color(theme::muted()),
-            )
-            .child(
-                primary_button_pad(
-                    "event-start",
-                    if self.running {
-                        "Game running…"
-                    } else {
-                        "Start event"
-                    },
-                    self.pad_label(NavAction::Confirm),
-                )
-                .when(disabled, |d| d.opacity(0.4))
-                .when(!disabled, |d| {
-                    d.on_click(cx.listener(|this, _, _, cx| this.start(cx)))
-                }),
-            );
 
         div()
             .flex()
@@ -2164,9 +2182,10 @@ impl EventsView {
                             .items_center()
                             .gap_3()
                             .child(
-                                button_pad(
+                                button_icon_pad(
                                     "career-back-events",
-                                    format!("← {}", series.name),
+                                    icons::ARROW_LEFT,
+                                    series.name.clone(),
                                     self.pad_label(NavAction::Back),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2188,10 +2207,11 @@ impl EventsView {
                             .items_center()
                             .gap_2()
                             .child(
-                                button_pad(
+                                button_icon_pad(
                                     "career-prev-event",
-                                    "← Prev",
-                                    self.connected_pad.map(|_| "◀"),
+                                    icons::CHEVRON_LEFT,
+                                    "Prev",
+                                    self.connected_pad.map(|_| "D-L"),
                                 )
                                 .when(!has_prev, |d| d.opacity(0.4))
                                 .when(has_prev, |d| {
@@ -2201,17 +2221,18 @@ impl EventsView {
                                 }),
                             )
                             .child(
-                                button_pad(
+                                button_icon_pad(
                                     "career-next-event",
-                                    "Next →",
-                                    self.connected_pad.map(|_| "▶"),
+                                    icons::CHEVRON_RIGHT,
+                                    "Next",
+                                    self.connected_pad.map(|_| "D-R"),
                                 )
-                                    .when(!has_next, |d| d.opacity(0.4))
-                                    .when(has_next, |d| {
-                                        d.on_click(cx.listener(|this, _, _, cx| {
-                                            this.step_event(1, cx);
-                                        }))
-                                    }),
+                                .when(!has_next, |d| d.opacity(0.4))
+                                .when(has_next, |d| {
+                                    d.on_click(cx.listener(|this, _, _, cx| {
+                                        this.step_event(1, cx);
+                                    }))
+                                }),
                             ),
                     ),
             )
@@ -2231,7 +2252,6 @@ impl EventsView {
                     .overflow_y_scroll()
                     .child(body_grid),
             )
-            .child(footer)
     }
 
     fn special_details(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
@@ -2600,7 +2620,9 @@ impl EventsView {
                 .child(section_title("Event configuration (event.ini)").mt_0());
             for sec in e.ini.sections() {
                 config = config.child(
-                    line(format!("[{}]", sec.name), avail_w - 24.).text_color(theme::accent()),
+                    line(format!("[{}]", sec.name), avail_w - 24.)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::accent_text()),
                 );
                 for (k, v) in sec.entries() {
                     config = config.child(
@@ -2641,8 +2663,8 @@ impl EventsView {
                                 .cursor_pointer()
                                 .border_b_1()
                                 .border_color(theme::border())
-                                .when(i == selected, |d| d.bg(theme::selected()))
-                                .hover(|s| s.bg(theme::panel_hover()))
+                                .when(i == selected, |d| d.bg(theme::active_pill()))
+                                .hover(|s| s.bg(theme::raised()))
                                 .child(
                                     div()
                                         .w(px(280.))
@@ -2716,16 +2738,6 @@ impl EventsView {
             )
             .child(list);
 
-        let unavailable = self
-            .current_event()
-            .and_then(|e| events::available(&self.root, e, None).err())
-            .map(|e| format!("Missing content: {e:#}"));
-        let blocked = self.running
-            || self.loading
-            || self.error.is_some()
-            || self.current_event().is_none();
-        let disabled = blocked || unavailable.is_some();
-
         let mut counts = [0usize; 3];
         for e in &self.catalog.special {
             let m = self.progress.get(&e.id).medal;
@@ -2735,44 +2747,6 @@ impl EventsView {
         }
         let total = self.catalog.special.len();
         let earned: usize = counts.iter().sum();
-
-        let footer_text = unavailable.as_ref().cloned().unwrap_or_else(|| {
-            "D-pad: select · A / Start: launch · X: difficulty".into()
-        });
-        let footer = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .px_5()
-            .py_2()
-            .flex_shrink_0()
-            .border_t_1()
-            .border_color(theme::border())
-            .bg(theme::surface())
-            .child(
-                line(footer_text, (detail_w - 240.).max(160.)).text_color(if unavailable.is_some()
-                {
-                    theme::error()
-                } else {
-                    theme::muted()
-                }),
-            )
-            .child(
-                primary_button_pad(
-                    "event-start",
-                    if self.running {
-                        "Game running…"
-                    } else {
-                        "Start event"
-                    },
-                    self.pad_label(NavAction::Confirm),
-                )
-                .when(disabled, |d| d.opacity(0.4))
-                .when(!disabled, |d| {
-                    d.on_click(cx.listener(|this, _, _, cx| this.start(cx)))
-                }),
-            );
 
         div()
             .flex()
@@ -2863,8 +2837,13 @@ impl EventsView {
                                     ),
                             )
                             .child(
-                                button_pad("events-refresh", "Refresh", self.pad_label(NavAction::Search))
-                                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                                button_icon_pad(
+                                    "events-refresh",
+                                    icons::REFRESH,
+                                    "Refresh",
+                                    self.pad_label(NavAction::Search),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                             ),
                     ),
             )
@@ -2872,19 +2851,11 @@ impl EventsView {
             .child(
                 div().flex().flex_1().min_h_0().child(left).child(
                     div()
-                        .flex()
-                        .flex_col()
+                        .id("event-details")
                         .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .id("event-details")
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .child(self.special_details(detail_w, cx)),
-                        )
-                        .child(footer),
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(self.special_details(detail_w, cx)),
                 ),
             )
     }

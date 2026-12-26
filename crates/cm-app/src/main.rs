@@ -8,6 +8,7 @@ mod cli;
 mod content_sort;
 mod csp_view;
 mod events_view;
+mod icons;
 mod mods_view;
 mod nav;
 mod online_view;
@@ -145,7 +146,7 @@ fn main() {
                         div()
                             .p_2()
                             .rounded(px(theme::RADIUS_SM))
-                            .bg(theme::panel())
+                            .bg(theme::surface())
                             .border_1()
                             .border_color(theme::border())
                             .overflow_hidden()

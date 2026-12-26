@@ -26,12 +26,17 @@ use gpui::{
 };
 
 use crate::events_view::Running;
+use crate::icons;
 use crate::nav::{InputDevice, NavAction, PadKind};
 use crate::text_input::TextInput;
 use crate::theme;
-use crate::widgets::{button, button_pad, chip, focus_ring, panel, picture, section_title, segmented, track_map};
+use crate::widgets::{
+    BadgeTone, SwitchSubTab, button, button_icon, button_icon_pad, chip, filter_pill, focus_ring,
+    panel, picture, section_title, segmented, sub_tabs, track_map,
+};
 
 impl EventEmitter<Running> for OnlineView {}
+impl EventEmitter<SwitchSubTab> for OnlineView {}
 
 /// Emitted when the user clicks a missing car/track link to search it in the Mod Browser.
 #[derive(Clone, Debug)]
@@ -1782,17 +1787,31 @@ impl OnlineView {
                 .w(px(cols.star))
                 .flex_shrink_0()
                 .flex()
+                .items_center()
                 .justify_center()
-                .text_lg()
                 .cursor_pointer()
-                .text_color(if favourite { theme::accent() } else { theme::muted() })
+                .text_color(if favourite { theme::accent() } else { theme::faint() })
                 .hover(|s| s.text_color(theme::accent()))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     // The row behind opens the server; the star only toggles.
                     cx.stop_propagation();
                     this.toggle_favourite(address.clone(), name.clone(), cx);
                 }))
-                .child(if favourite { "★" } else { "☆" })
+                .child(
+                    icons::icon(
+                        if favourite {
+                            icons::STAR_FILLED
+                        } else {
+                            icons::STAR
+                        },
+                        15.,
+                    )
+                    .text_color(if favourite {
+                        theme::accent()
+                    } else {
+                        theme::muted()
+                    }),
+                )
         };
 
         let ping = server.and_then(|s| self.ping_of(s));
@@ -1878,7 +1897,7 @@ impl OnlineView {
         let mut badges = div().w(px(cols.info)).flex_shrink_0().flex().items_center().justify_end().gap_1();
         if let Some(s) = server {
             if s.password {
-                badges = badges.child(badge("Password"));
+                badges = badges.child(lock_badge());
             }
             if !s.pickup {
                 badges = badges.child(badge("Booking"));
@@ -1898,7 +1917,7 @@ impl OnlineView {
             .gap(px(GAP))
             .rounded(px(theme::RADIUS_SM))
             .cursor_pointer()
-            .hover(|s| s.bg(theme::panel_hover()))
+            .hover(|s| s.bg(theme::raised()))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.selected = vis;
                 this.focus = Focus::List;
@@ -1925,24 +1944,34 @@ impl OnlineView {
         for (i, key) in Sort::ALL.into_iter().enumerate() {
             let active = sort.filter(|(k, _)| *k == key);
             let right = matches!(key, Sort::Ping | Sort::Drivers);
-            let arrow = active.map(|(_, desc)| if desc { " ↓" } else { " ↑" }).unwrap_or("");
             let cell = div()
                 .id(("online-col", i))
                 .w(px(cols.of(key)))
                 .flex_shrink_0()
                 .flex()
+                .items_center()
+                .gap_1()
                 .when(right, |d| d.justify_end())
                 .rounded(px(theme::RADIUS_SM))
                 .cursor_pointer()
                 .text_xs()
                 .font_weight(if active.is_some() { FontWeight::BOLD } else { FontWeight::NORMAL })
                 .text_color(if active.is_some() { theme::accent() } else { theme::muted() })
-                .hover(|s| s.bg(theme::panel_hover()).text_color(theme::text()))
+                .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.focus = Focus::Header(i);
                     this.click_sort(key, cx);
                 }))
-                .child(format!("{}{arrow}", key.label().to_uppercase()));
+                .child(key.label().to_uppercase())
+                .when_some(active, |d, (_, desc)| {
+                    d.child(
+                        icons::icon(
+                            if desc { icons::CHEVRON_DOWN } else { icons::CHEVRON_UP },
+                            11.,
+                        )
+                        .text_color(theme::accent()),
+                    )
+                });
             let focused = self.shows_focus() && self.focus == Focus::Header(i);
             row = row.child(focus_ring(cell, focused));
             if key == Sort::Track {
@@ -1975,9 +2004,15 @@ impl OnlineView {
                         Source::Lobby => self.lobby_loading,
                         _ => self.lookups.values().any(|l| matches!(l, Lookup::Loading)),
                     };
-                    button_pad("online-refresh", if busy { "Refreshing…" } else { "Refresh" }, self.pad_label(NavAction::Primary)).when(busy, |d| d.opacity(0.6))
+                    button_icon_pad(
+                        "online-refresh",
+                        icons::REFRESH,
+                        if busy { "Refreshing…" } else { "Refresh" },
+                        self.pad_label(NavAction::Primary),
+                    )
+                    .when(busy, |d| d.opacity(0.6))
                 }
-                BarItem::AddServer => button("online-add", "Add server"),
+                BarItem::AddServer => button_icon("online-add", icons::PLUS, "Add server"),
             };
             let item = *item;
             let el = focus_ring(el, focused(i)).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -2081,11 +2116,32 @@ impl OnlineView {
             .when_some(self.add_error.clone(), |d, e| d.child(div().text_sm().text_color(theme::error()).child(e)))
     }
 
+    fn online_sub_tabs(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let active = match self.source {
+            Source::Lobby => 0,
+            Source::Favourites => 1,
+            Source::Recent => 2,
+        };
+        let items = ["Servers", "Favourites", "Recent"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, lbl)| {
+                chip(("online-subtab", i), lbl, i == active)
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(SwitchSubTab(i))))
+            })
+            .collect();
+        sub_tabs(
+            items,
+            self.pad_label(NavAction::SubPrev),
+            self.pad_label(NavAction::SubNext),
+        )
+    }
+
     fn render_list(&mut self, col_w: f32, cx: &mut Context<Self>) -> AnyElement {
         let title = match self.source {
-            Source::Lobby => "Servers",
-            Source::Favourites => "Favourites",
-            Source::Recent => "Recent",
+            Source::Lobby => "Online",
+            Source::Favourites => "Online",
+            Source::Recent => "Online",
         };
         let header = panel()
             .flex()
@@ -2102,8 +2158,16 @@ impl OnlineView {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(div().text_xl().font_weight(FontWeight::BOLD).child(title))
-                            .child(div().text_sm().text_color(theme::muted()).child(self.summary())),
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_4()
+                                    .child(div().text_xl().font_weight(FontWeight::BOLD).child(title))
+                                    .child(self.online_sub_tabs(cx)),
+                            )
+                            .child(div().text_xs().text_color(theme::muted()).child(self.summary())),
                     )
                     .child(div().w(px(320.)).flex_shrink_0().child(self.search.clone())),
             )
@@ -2268,7 +2332,7 @@ impl OnlineView {
         let mut badges = div().flex().flex_wrap().gap_1();
         if let Some(s) = server {
             if s.password {
-                badges = badges.child(badge("Password"));
+                badges = badges.child(lock_badge());
             }
             if !s.pickup {
                 badges = badges.child(badge("Booking"));
@@ -2311,18 +2375,33 @@ impl OnlineView {
                     .flex_col()
                     .gap_2()
                     .flex_shrink_0()
-                    .child(button_pad("online-back", "Back", self.pad_label(NavAction::Back)).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_detail(cx))))
                     .child(
-                        button_pad("online-fav", if favourite { "★" } else { "☆" }, self.pad_label(NavAction::Secondary))
-                            .justify_center()
-                            .text_lg()
-                            .text_color(if favourite { theme::accent() } else { theme::muted() })
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_detail_favourite(cx))),
+                        button_icon_pad("online-back", icons::ARROW_LEFT, "Back", self.pad_label(NavAction::Back))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_detail(cx))),
                     )
                     .child(
-                        button_pad("online-reload", if d.loading { "Refreshing…" } else { "Refresh" }, self.pad_label(NavAction::Search))
-                            .when(d.loading, |b| b.opacity(0.6))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.load_detail(cx))),
+                        button_icon_pad(
+                            "online-fav",
+                            if favourite { icons::STAR_FILLED } else { icons::STAR },
+                            if favourite { "Saved" } else { "Favourite" },
+                            self.pad_label(NavAction::Secondary),
+                        )
+                        .when(favourite, |d| {
+                            d.bg(theme::accent_soft())
+                                .border_color(theme::accent_border())
+                                .text_color(theme::accent_text())
+                        })
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_detail_favourite(cx))),
+                    )
+                    .child(
+                        button_icon_pad(
+                            "online-reload",
+                            icons::REFRESH,
+                            if d.loading { "Refreshing…" } else { "Refresh" },
+                            self.pad_label(NavAction::Search),
+                        )
+                        .when(d.loading, |b| b.opacity(0.6))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.load_detail(cx))),
                     )
                     .when(booked_here, |el| {
                         el.child(
@@ -2418,14 +2497,14 @@ impl OnlineView {
                 .items_center()
                 .gap_1()
                 .child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(c.name.clone()))
-                .when(selected, |d| d.child(div().text_sm().text_color(theme::accent()).child("✓")));
+                .when(selected, |d| d.child(icons::icon(icons::CHECK, 13.).text_color(theme::accent())));
             let base = div()
                 .id(("online-car", i))
                 .rounded(px(theme::RADIUS_MD))
-                .bg(if selected { theme::selected() } else { theme::panel() })
+                .bg(if selected { theme::active_pill() } else { theme::surface() })
                 .when(!available, |d| d.opacity(0.75))
                 .when(available, |d| {
-                    d.cursor_pointer().hover(|s| s.bg(theme::panel_hover())).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    d.cursor_pointer().hover(|s| s.bg(theme::raised())).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if let Some(det) = this.detail.as_mut() {
                             det.focus = offset + i;
                         }
@@ -2582,16 +2661,26 @@ fn badge(label: &'static str) -> gpui::Div {
     badge_owned(label.to_owned())
 }
 
-fn badge_owned(label: String) -> gpui::Div {
+fn lock_badge() -> gpui::Div {
     div()
         .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_1()
         .px_2()
         .py(px(2.))
         .rounded(px(theme::RADIUS_SM))
         .bg(theme::raised())
+        .border_1()
+        .border_color(theme::border())
         .text_xs()
         .text_color(theme::muted())
-        .child(label)
+        .child(icons::icon(icons::LOCK, 11.).text_color(theme::muted()))
+        .child("Password")
+}
+
+fn badge_owned(label: String) -> gpui::Div {
+    crate::widgets::badge(label, BadgeTone::Neutral)
 }
 
 fn notice(text: String, warn: bool) -> gpui::Div {
@@ -2699,36 +2788,9 @@ fn missing_last<T: Ord>(a: Option<T>, b: Option<T>, dir: impl Fn(Ordering) -> Or
     }
 }
 
-/// A filter toggle drawn as a checkbox, so it reads as "show only these" rather than a button.
+/// A filter toggle rendered as a pill chip using the shared Paddock Editorial style.
 fn filter_chip(id: impl Into<gpui::ElementId>, label: &'static str, on: bool) -> Stateful<gpui::Div> {
-    let check = div()
-        .size(px(16.))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(theme::RADIUS_SM))
-        .border_1()
-        .text_xs()
-        .font_weight(FontWeight::BOLD)
-        .when(on, |d| d.bg(theme::accent()).border_color(theme::accent()).text_color(theme::on_accent()).child("✓"))
-        .when(!on, |d| d.border_color(theme::muted()));
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap_2()
-        .min_h(px(theme::MIN_TARGET_H))
-        .px_3()
-        .rounded(px(theme::RADIUS_SM))
-        .border_1()
-        .border_color(if on { theme::accent() } else { theme::border() })
-        .text_sm()
-        .text_color(if on { theme::text() } else { theme::muted() })
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::panel_hover()).text_color(theme::text()))
-        .child(check)
-        .child(label)
+    filter_pill(id, label, on)
 }
 
 /// A fixed-width list cell: a title and an optional small second line (amber when `warn`).

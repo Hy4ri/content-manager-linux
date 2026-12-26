@@ -9,7 +9,7 @@ use gpui::{
     KeyBindingContextPredicate, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun,
     UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative,
-    rgba, size,
+    size,
 };
 use unicode_segmentation::*;
 
@@ -494,7 +494,7 @@ impl Element for TextElement {
                         point(bounds.left() + line.x_for_index(selected_range.start), bounds.top()),
                         point(bounds.left() + line.x_for_index(selected_range.end), bounds.bottom()),
                     ),
-                    rgba(0xff8a1f40),
+                    theme::accent_soft(),
                 )),
                 None,
             )
@@ -561,12 +561,14 @@ impl Render for TextInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
-            .px_2()
+            .min_h(px(theme::MIN_TARGET_H))
+            .items_center()
+            .px_3()
             .py_1()
-            .rounded_sm()
+            .rounded(px(theme::RADIUS_SM))
             .bg(theme::input_bg())
             .border_1()
-            .border_color(if focused { theme::accent() } else { theme::border() })
+            .border_color(if focused { theme::accent() } else { theme::border_strong() })
             .text_sm()
             .overflow_hidden()
             .child(TextElement { input: cx.entity() })

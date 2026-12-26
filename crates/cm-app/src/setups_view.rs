@@ -8,25 +8,29 @@ use ac_core::{
     setups::{self, SetupDiffRow, SetupEntry},
 };
 use gpui::{
-    AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div,
+    AppContext, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px,
 };
 
 use crate::app::Content;
+use crate::icons;
 use crate::nav::{InputDevice, NavAction, PadKind};
 use crate::text_input::TextInput;
 use crate::theme;
-use crate::widgets::{button, chip, focus_ring, panel, primary_button, section_title};
+use crate::widgets::{
+    SwitchSubTab, button, button_icon, chip, danger_button, focus_ring_card_bordered, panel,
+    primary_button, primary_button_icon, section_title, segmented, shorten_path, sub_tabs,
+};
 
 fn input_box(input: Entity<TextInput>) -> gpui::Div {
     div()
         .px_2()
         .py_1()
         .rounded(px(theme::RADIUS_SM))
-        .bg(theme::raised())
+        .bg(theme::input_bg())
         .border_1()
-        .border_color(theme::border())
+        .border_color(theme::border_strong())
         .child(input)
 }
 
@@ -437,45 +441,89 @@ impl SetupsView {
     }
 }
 
+impl EventEmitter<SwitchSubTab> for SetupsView {}
+
 impl Render for SetupsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shows_focus = self.input_device.shows_focus();
         let setups_root = setups::setups_dir(&self.root);
+        let pad_label = |a: NavAction| self.connected_pad.map(|p| p.input_device().label(a));
 
+        let garage_sub_tabs = sub_tabs(
+            ["Cars", "Setups"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, lbl)| {
+                    chip(("garage-subtab", i), lbl, i == 1)
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(SwitchSubTab(i))))
+                })
+                .collect(),
+            pad_label(NavAction::SubPrev),
+            pad_label(NavAction::SubNext),
+        );
+
+        let setup_count = if self.entries.len() == 1 {
+            "1 setup file".to_string()
+        } else {
+            format!("{} setup files", self.entries.len())
+        };
         let toolbar = div()
             .flex()
             .items_center()
-            .gap_2()
+            .justify_between()
+            .gap_3()
             .child(
-                chip("setups-all", "All setups", self.filter == FilterMode::All)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.filter = FilterMode::All;
-                        this.refilter(cx);
-                    })),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(div().text_xl().font_weight(FontWeight::BOLD).child("Garage"))
+                            .child(garage_sub_tabs),
+                    )
+                    .child(div().text_xs().text_color(theme::muted()).child(setup_count)),
             )
             .child(
-                chip(
-                    "setups-combo",
-                    "This car + track",
-                    self.filter == FilterMode::CurrentCombo,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.filter = FilterMode::CurrentCombo;
-                    this.refilter(cx);
-                })),
-            )
-            .child(div().w(px(220.)).child(input_box(self.search.clone())))
-            .child(div().flex_1())
-            .child(
-                button("setups-import-toggle", if self.import_open { "Close import" } else { "Import .ini" })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.import_open = !this.import_open;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                button("setups-refresh", "Refresh")
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(segmented(vec![
+                        chip("setups-all", "All setups", self.filter == FilterMode::All)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.filter = FilterMode::All;
+                                this.refilter(cx);
+                            })),
+                        chip(
+                            "setups-combo",
+                            "This car + track",
+                            self.filter == FilterMode::CurrentCombo,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.filter = FilterMode::CurrentCombo;
+                            this.refilter(cx);
+                        })),
+                    ]))
+                    .child(div().w(px(210.)).child(input_box(self.search.clone())))
+                    .child(
+                        button_icon(
+                            "setups-import-toggle",
+                            icons::UPLOAD,
+                            if self.import_open { "Close" } else { "Import .ini" },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.import_open = !this.import_open;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        button_icon("setups-refresh", icons::REFRESH, "Refresh")
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                    ),
             );
 
         let import_drawer = self.import_open.then(|| {
@@ -513,7 +561,7 @@ impl Render for SetupsView {
                 match setups_root {
                     Some(dir) => format!(
                         "No .ini setups found in {}. Save one in-game or click Import .ini.",
-                        dir.display()
+                        shorten_path(&dir)
                     ),
                     None => "Couldn't locate Assetto Corsa Documents/setups folder.".into(),
                 }
@@ -536,7 +584,7 @@ impl Render for SetupsView {
                     let active = pos == self.selected;
                     let car_name = self.car_label(&e.car_id);
                     let track_name = self.track_label(&e.track_id);
-                    focus_ring(
+                    focus_ring_card_bordered(
                         div()
                             .id(("setup-row", pos))
                             .flex()
@@ -545,11 +593,16 @@ impl Render for SetupsView {
                             .p_2p5()
                             .rounded(px(theme::RADIUS_MD))
                             .cursor_pointer()
-                            .when(active, |d| d.bg(theme::overlay()))
+                            .when(active, |d| d.bg(theme::active_pill()))
                             .when(!active, |d| {
                                 d.bg(theme::surface()).hover(|s| s.bg(theme::raised()))
                             }),
                         shows_focus && active,
+                        if active {
+                            theme::active_pill_border()
+                        } else {
+                            theme::border()
+                        },
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_visible(pos, cx);
@@ -629,7 +682,7 @@ impl Render for SetupsView {
                     .items_center()
                     .gap_2()
                     .child(
-                        primary_button("setup-export", "Export .ini")
+                        button_icon("setup-export", icons::DOWNLOAD, "Export .ini")
                             .on_click(cx.listener(|this, _, _, cx| this.export_selected(cx))),
                     )
                     .child(
@@ -646,13 +699,14 @@ impl Render for SetupsView {
                         )),
                     )
                     .child(
-                        button(
+                        danger_button(
                             "setup-delete",
                             if is_confirming {
                                 "Confirm delete"
                             } else {
                                 "Delete"
                             },
+                            is_confirming,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx))),
                     );
@@ -664,7 +718,7 @@ impl Render for SetupsView {
                         .gap_2()
                         .child(div().w(px(260.)).child(input_box(self.rename_input.clone())))
                         .child(
-                            primary_button("setup-rename-save", "Save")
+                            primary_button_icon("setup-rename-save", icons::SAVE, "Save", None)
                                 .on_click(cx.listener(|this, _, _, cx| this.submit_rename(cx))),
                         )
                         .child(button("setup-rename-cancel", "Cancel").on_click(cx.listener(
@@ -750,7 +804,7 @@ impl Render for SetupsView {
                                     .child(
                                         div()
                                             .flex_1()
-                                            .text_color(theme::accent())
+                                            .text_color(theme::accent_text())
                                             .child(r.right.clone().unwrap_or_else(|| "-".into())),
                                     )
                             }))
@@ -761,18 +815,21 @@ impl Render for SetupsView {
                         Some(ini) => div()
                             .flex()
                             .flex_col()
-                            .gap_2()
-                            .children(ini.sections().iter().map(|s| {
+                            .gap_2p5()
+                            .children(ini.sections().iter().enumerate().map(|(si, s)| {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap_0p5()
+                                    .gap_1()
+                                    .when(si > 0, |d| {
+                                        d.pt_2p5().border_t_1().border_color(theme::divider())
+                                    })
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(theme::accent())
-                                            .child(format!("[{}]", s.name)),
+                                            .text_color(theme::text())
+                                            .child(s.name.clone()),
                                     )
                                     .children(s.entries().map(|(k, v)| {
                                         div()
@@ -786,7 +843,12 @@ impl Render for SetupsView {
                                                     .truncate()
                                                     .child(k.to_owned()),
                                             )
-                                            .child(div().flex_1().child(v.to_owned()))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_color(theme::text())
+                                                    .child(v.to_owned()),
+                                            )
                                     }))
                             }))
                             .into_any_element(),
@@ -834,7 +896,7 @@ impl Render for SetupsView {
                                     .text_xs()
                                     .text_color(theme::faint())
                                     .truncate()
-                                    .child(entry.path.display().to_string()),
+                                    .child(shorten_path(&entry.path)),
                             ),
                     )
                     .child(actions)

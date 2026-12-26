@@ -221,7 +221,7 @@ fn landing_index(src_pos: FocusPos, src_zone: &ZoneSpec, target_zone: &ZoneSpec,
     match action {
         NavAction::Up => {
             let col = (src_pos.index % src_cols).min(target_cols - 1);
-            let num_rows = (target_zone.len + target_cols - 1) / target_cols;
+            let num_rows = target_zone.len.div_ceil(target_cols);
             let bottom_row = num_rows.saturating_sub(1);
             let target_idx = bottom_row * target_cols + col;
             target_idx.min(target_zone.len - 1)
@@ -232,8 +232,7 @@ fn landing_index(src_pos: FocusPos, src_zone: &ZoneSpec, target_zone: &ZoneSpec,
         }
         NavAction::Left => {
             // Last index of row 0
-            let last_in_row0 = (target_cols - 1).min(target_zone.len - 1);
-            last_in_row0
+            (target_cols - 1).min(target_zone.len - 1)
         }
         NavAction::Right => 0,
         _ => 0,
