@@ -138,6 +138,10 @@ impl TrackEntry {
 pub struct Weather {
     pub id: String,
     pub name: String,
+    /// Optional CSP `ac.WeatherType` numeric ID from `[__LAUNCHER_CM] WEATHER_TYPE`.
+    pub weather_type: Option<i32>,
+    /// Road temperature coefficient from `[LAUNCHER] TEMPERATURE_COEFF` (default `1.0`).
+    pub temp_coeff: f64,
 }
 
 /// Case-insensitive order that compares digit runs as numbers, so
@@ -425,11 +429,51 @@ pub fn scan_weather(ac_root: &Path) -> Vec<Weather> {
             let ini = IniFile::load(&d.join("weather.ini")).unwrap_or_default();
             let name = ini
                 .get("LAUNCHER", "NAME")
-                .map(str::to_owned)
+                .map(|s| s.split(';').next().unwrap_or(s).trim().to_owned())
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| pretty_weather_name(&id));
-            Weather { id, name }
+            let weather_type = ini
+                .get("__LAUNCHER_CM", "WEATHER_TYPE")
+                .and_then(|s| crate::csp::parse_weather_type(s.split(';').next().unwrap_or(s)));
+            let temp_coeff = ini
+                .get("LAUNCHER", "TEMPERATURE_COEFF")
+                .and_then(|s| s.split(';').next().unwrap_or(s).trim().parse::<f64>().ok())
+                .unwrap_or(1.0);
+            Weather {
+                id,
+                name,
+                weather_type,
+                temp_coeff,
+            }
         })
         .collect()
+}
+
+/// Picks the best installed `content/weather` preset ID for a CSP WeatherFX type ID,
+/// so `[WEATHER] NAME` stays valid for AC and any Sol/Pure preset metadata.
+pub fn best_weather_preset(weathers: &[Weather], weather_type: i32) -> (String, f64) {
+    if let Some(w) = weathers.iter().find(|w| w.weather_type == Some(weather_type)) {
+        return (w.id.clone(), w.temp_coeff);
+    }
+    let preferred: &[&str] = match weather_type {
+        15 | 29 | 30 => &["3_clear", "4_mid_clear"],
+        16 | 31 => &["4_mid_clear", "3_clear", "5_light_clouds"],
+        17 => &["5_light_clouds", "4_mid_clear"],
+        18 => &["6_mid_clouds", "5_light_clouds"],
+        19 => &["7_heavy_clouds", "6_mid_clouds"],
+        20 | 22 | 24 | 25 => &["1_heavy_fog", "2_light_fog"],
+        21 | 23 => &["2_light_fog", "1_heavy_fog"],
+        _ => &["7_heavy_clouds", "6_mid_clouds", "3_clear"],
+    };
+    for cand in preferred {
+        if let Some(w) = weathers.iter().find(|w| w.id.eq_ignore_ascii_case(cand)) {
+            return (w.id.clone(), w.temp_coeff);
+        }
+    }
+    weathers
+        .first()
+        .map(|w| (w.id.clone(), w.temp_coeff))
+        .unwrap_or_else(|| ("3_clear".into(), 1.0))
 }
 
 /// `4_mid_clear` -> `Mid Clear`.

@@ -955,6 +955,385 @@ fn same_value(a: &str, b: &str) -> bool {
     }
 }
 
+/// One CSP WeatherFX `ac.WeatherType` entry (`__CM_WEATHER_TYPE` in `race.ini`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CspWeatherType {
+    pub id: i32,
+    pub key: &'static str,
+    pub label: &'static str,
+    pub needs_snow: bool,
+    pub wet: bool,
+}
+
+/// WeatherFX types ordered for Quick Drive's picker (clear -> clouds -> atmosphere -> rain -> storm -> snow).
+pub const CSP_WEATHER_TYPES: &[CspWeatherType] = &[
+    CspWeatherType { id: 15, key: "Clear", label: "Clear", needs_snow: false, wet: false },
+    CspWeatherType { id: 16, key: "FewClouds", label: "Few clouds", needs_snow: false, wet: false },
+    CspWeatherType { id: 17, key: "ScatteredClouds", label: "Scattered clouds", needs_snow: false, wet: false },
+    CspWeatherType { id: 18, key: "BrokenClouds", label: "Broken clouds", needs_snow: false, wet: false },
+    CspWeatherType { id: 19, key: "OvercastClouds", label: "Overcast", needs_snow: false, wet: false },
+    CspWeatherType { id: 31, key: "Windy", label: "Windy", needs_snow: false, wet: false },
+    CspWeatherType { id: 20, key: "Fog", label: "Fog", needs_snow: false, wet: false },
+    CspWeatherType { id: 21, key: "Mist", label: "Mist", needs_snow: false, wet: false },
+    CspWeatherType { id: 23, key: "Haze", label: "Haze", needs_snow: false, wet: false },
+    CspWeatherType { id: 22, key: "Smoke", label: "Smoke", needs_snow: false, wet: false },
+    CspWeatherType { id: 25, key: "Dust", label: "Dust", needs_snow: false, wet: false },
+    CspWeatherType { id: 24, key: "Sand", label: "Sand", needs_snow: false, wet: false },
+    CspWeatherType { id: 3, key: "LightDrizzle", label: "Light drizzle", needs_snow: false, wet: true },
+    CspWeatherType { id: 4, key: "Drizzle", label: "Drizzle", needs_snow: false, wet: true },
+    CspWeatherType { id: 5, key: "HeavyDrizzle", label: "Heavy drizzle", needs_snow: false, wet: true },
+    CspWeatherType { id: 6, key: "LightRain", label: "Light rain", needs_snow: false, wet: true },
+    CspWeatherType { id: 7, key: "Rain", label: "Rain", needs_snow: false, wet: true },
+    CspWeatherType { id: 8, key: "HeavyRain", label: "Heavy rain", needs_snow: false, wet: true },
+    CspWeatherType { id: 0, key: "LightThunderstorm", label: "Light thunderstorm", needs_snow: false, wet: true },
+    CspWeatherType { id: 1, key: "Thunderstorm", label: "Thunderstorm", needs_snow: false, wet: true },
+    CspWeatherType { id: 2, key: "HeavyThunderstorm", label: "Heavy thunderstorm", needs_snow: false, wet: true },
+    CspWeatherType { id: 32, key: "Hail", label: "Hail", needs_snow: false, wet: true },
+    CspWeatherType { id: 26, key: "Squalls", label: "Squalls", needs_snow: false, wet: false },
+    CspWeatherType { id: 9, key: "LightSnow", label: "Light snow", needs_snow: true, wet: true },
+    CspWeatherType { id: 10, key: "Snow", label: "Snow", needs_snow: true, wet: true },
+    CspWeatherType { id: 11, key: "HeavySnow", label: "Heavy snow", needs_snow: true, wet: true },
+    CspWeatherType { id: 12, key: "LightSleet", label: "Light sleet", needs_snow: true, wet: true },
+    CspWeatherType { id: 13, key: "Sleet", label: "Sleet", needs_snow: true, wet: true },
+    CspWeatherType { id: 14, key: "HeavySleet", label: "Heavy sleet", needs_snow: true, wet: true },
+    CspWeatherType { id: 27, key: "Tornado", label: "Tornado", needs_snow: false, wet: false },
+    CspWeatherType { id: 28, key: "Hurricane", label: "Hurricane", needs_snow: false, wet: true },
+    CspWeatherType { id: 29, key: "Cold", label: "Cold", needs_snow: false, wet: false },
+    CspWeatherType { id: 30, key: "Hot", label: "Hot", needs_snow: false, wet: false },
+];
+
+pub fn csp_weather_by_id(id: i32) -> Option<&'static CspWeatherType> {
+    CSP_WEATHER_TYPES.iter().find(|t| t.id == id)
+}
+
+pub fn csp_weather_label(id: i32) -> String {
+    csp_weather_by_id(id)
+        .map(|t| t.label.to_owned())
+        .unwrap_or_else(|| format!("Weather #{id}"))
+}
+
+pub fn is_wet_weather(id: i32) -> bool {
+    csp_weather_by_id(id).is_some_and(|t| t.wet)
+}
+
+/// Parses `[__LAUNCHER_CM] WEATHER_TYPE` (either integer id or enum key like `Clear`).
+pub fn parse_weather_type(raw: &str) -> Option<i32> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<i32>() {
+        return (0..=32).contains(&n).then_some(n);
+    }
+    CSP_WEATHER_TYPES
+        .iter()
+        .find(|t| t.key.eq_ignore_ascii_case(s))
+        .map(|t| t.id)
+}
+
+/// Installed WeatherFX style (`extension/weather/<id>/weather.lua`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeatherStyle {
+    pub id: String,
+    pub name: String,
+    pub author: String,
+    pub version: String,
+}
+
+/// Installed WeatherFX controller or weather plan (`extension/weather-controllers/<id>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeatherController {
+    pub id: String,
+    pub name: String,
+    pub author: String,
+    pub version: String,
+    pub description: String,
+    /// `true` when the controller renders the user's selected `__CM_WEATHER_TYPE`
+    /// (e.g. Default, Sol, Pure Static). `false` when it drives its own dynamic plan
+    /// (e.g. Live, Pure Planner, Sol Planner).
+    pub follows_weather: bool,
+}
+
+/// Detected Custom Shaders Patch WeatherFX / 24h time capabilities for Quick Drive.
+#[derive(Clone, Debug, Default)]
+pub struct WeatherFxInfo {
+    pub installed: bool,
+    pub version: String,
+    pub active: bool,
+    pub conditions_24h: bool,
+    pub wfx_enabled: bool,
+    pub rain_fx_enabled: bool,
+    pub snow_supported: bool,
+    pub extended_limits: bool,
+    pub active_style: String,
+    pub active_controller: String,
+    pub base_controller: String,
+    pub styles: Vec<WeatherStyle>,
+    pub controllers: Vec<WeatherController>,
+}
+
+impl WeatherFxInfo {
+    pub fn controller(&self, id: &str) -> Option<&WeatherController> {
+        self.controllers.iter().find(|c| c.id == id)
+    }
+
+    /// Display name for the active WeatherFX style (e.g. `"Default"`, `"Pure"`, `"Sol"`).
+    pub fn style_label(&self) -> String {
+        self.styles
+            .iter()
+            .find(|s| s.id.eq_ignore_ascii_case(&self.active_style))
+            .map(|s| s.name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| {
+                if self.active_style.is_empty() {
+                    "Default".into()
+                } else {
+                    self.active_style.clone()
+                }
+            })
+    }
+
+    /// Weather types selectable under WeatherFX, hiding snow/sleet when CSP lacks `SNOW`.
+    pub fn weather_types(&self) -> Vec<&'static CspWeatherType> {
+        CSP_WEATHER_TYPES
+            .iter()
+            .filter(|t| !t.needs_snow || self.snow_supported)
+            .collect()
+    }
+}
+
+fn read_effective_csp_ini(ac_root: &Path, user_dir: Option<&Path>, file: &str) -> IniFile {
+    let mut ini = IniFile::load(&ac_root.join("extension").join("config").join(file))
+        .unwrap_or_default();
+    if let Some(ud) = user_dir
+        && let Ok(user) = IniFile::load(&ud.join(file))
+    {
+        for sec in user.sections() {
+            let dst = ini.section_mut(&sec.name);
+            for (k, v) in sec.entries() {
+                dst.set(k, v);
+            }
+        }
+    }
+    ini
+}
+
+fn strip_ini_comment(v: &str) -> &str {
+    v.split(';').next().unwrap_or(v).trim()
+}
+
+fn csp_ini_enabled(ini: &IniFile, section: &str, key: &str, default: bool) -> bool {
+    match ini.get(section, key) {
+        Some(v) => truthy(strip_ini_comment(v)),
+        None => default,
+    }
+}
+
+fn feature_supported(
+    manifest: &IniFile,
+    feature_key: &str,
+    ac_root: &Path,
+    user_dir: Option<&Path>,
+) -> bool {
+    let Some(raw) = manifest.get("FEATURES", feature_key) else {
+        return false;
+    };
+    let q = strip_ini_comment(raw);
+    if q.is_empty() || q == "0" {
+        return false;
+    }
+    if q == "1" {
+        return true;
+    }
+    // Feature can point at a module INI: `rain_fx.ini` or `file.ini:SECTION/KEY=val`.
+    let (file, rest) = match q.split_once(':') {
+        Some((f, r)) => (f.trim(), Some(r.trim())),
+        None => (q, None),
+    };
+    if !file.ends_with(".ini") {
+        return truthy(q);
+    }
+    let ini = read_effective_csp_ini(ac_root, user_dir, file);
+    let Some(rest) = rest else {
+        return csp_ini_enabled(&ini, "BASIC", "ENABLED", false);
+    };
+    let (path, expected) = match rest.split_once('=') {
+        Some((p, e)) => (p.trim(), Some(e.trim())),
+        None => (rest, None),
+    };
+    let (sec, key) = match path.split_once('/') {
+        Some((s, k)) => (s.trim(), k.trim()),
+        None => ("BASIC", path),
+    };
+    let val = ini.get(sec, key).map(strip_ini_comment).unwrap_or("");
+    match expected {
+        Some(exp) => val.eq_ignore_ascii_case(exp),
+        None => truthy(val),
+    }
+}
+
+fn scan_weather_styles(ac_root: &Path) -> Vec<WeatherStyle> {
+    let root = ac_root.join("extension").join("weather");
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(&root) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if id.starts_with('.') {
+            continue;
+        }
+        let manifest_path = dir.join("manifest.ini");
+        if !dir.join("weather.lua").is_file() && !manifest_path.is_file() {
+            continue;
+        }
+        let ini = IniFile::load(&manifest_path).unwrap_or_default();
+        let get = |k: &str| {
+            ini.get("ABOUT", k)
+                .map(strip_ini_comment)
+                .unwrap_or("")
+                .to_owned()
+        };
+        let name = get("NAME");
+        out.push(WeatherStyle {
+            name: if name.is_empty() { id.clone() } else { name },
+            author: get("AUTHOR"),
+            version: get("VERSION"),
+            id,
+        });
+    }
+    out.sort_by(|a, b| {
+        (a.id != "base")
+            .cmp(&(b.id != "base"))
+            .then_with(|| crate::content::natural_cmp(&a.name, &b.name))
+    });
+    out
+}
+
+fn scan_weather_controllers(ac_root: &Path) -> Vec<WeatherController> {
+    let root = ac_root.join("extension").join("weather-controllers");
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(&root) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if id.starts_with('.') {
+            continue;
+        }
+        let manifest_path = dir.join("manifest.ini");
+        if !dir.join("controller.lua").is_file() && !manifest_path.is_file() {
+            continue;
+        }
+        let ini = IniFile::load(&manifest_path).unwrap_or_default();
+        let get = |k: &str| {
+            ini.get("ABOUT", k)
+                .map(strip_ini_comment)
+                .unwrap_or("")
+                .to_owned()
+        };
+        let name = get("NAME");
+        let follows_weather = ini
+            .get("ABOUT", "FOLLOWS_SELECTED_WEATHER")
+            .map(|v| truthy(strip_ini_comment(v)))
+            .unwrap_or(true);
+        out.push(WeatherController {
+            name: if name.is_empty() { id.clone() } else { name },
+            author: get("AUTHOR"),
+            version: get("VERSION"),
+            description: get("DESCRIPTION"),
+            follows_weather,
+            id,
+        });
+    }
+    // Default (`base`) first, then other static weather controllers, then dynamic plans (Live, Pure/Sol planners).
+    out.sort_by(|a, b| {
+        (a.id != "base")
+            .cmp(&(b.id != "base"))
+            .then_with(|| (!a.follows_weather).cmp(&(!b.follows_weather)))
+            .then_with(|| crate::content::natural_cmp(&a.name, &b.name))
+    });
+    out
+}
+
+/// Detects CSP installation, 24h night-time support, and WeatherFX/Pure/Sol styles & controllers.
+pub fn detect_weather_fx(ac_root: &Path) -> WeatherFxInfo {
+    let mut info = WeatherFxInfo::default();
+    if !ac_root.join("dwrite.dll").is_file() {
+        return info;
+    }
+    let manifest_path = ac_root
+        .join("extension")
+        .join("config")
+        .join("data_manifest.ini");
+    let Ok(manifest) = IniFile::load(&manifest_path) else {
+        return info;
+    };
+    let Some(ver) = manifest.get("VERSION", "SHADERS_PATCH") else {
+        return info;
+    };
+    info.installed = true;
+    info.version = strip_ini_comment(ver).to_owned();
+
+    let user_dir = paths::documents_ac_dir(ac_root).map(|d| d.join("cfg").join("extension"));
+    let general = read_effective_csp_ini(ac_root, user_dir.as_deref(), "general.ini");
+    let weather_fx = read_effective_csp_ini(ac_root, user_dir.as_deref(), "weather_fx.ini");
+    let rain_fx = read_effective_csp_ini(ac_root, user_dir.as_deref(), "rain_fx.ini");
+
+    info.active = csp_ini_enabled(&general, "BASIC", "ENABLED", true);
+    info.conditions_24h =
+        info.active && feature_supported(&manifest, "CONDITIONS_24H", ac_root, user_dir.as_deref());
+    let launcher_ctrl = feature_supported(
+        &manifest,
+        "WEATHERFX_LAUNCHER_CONTROLLED",
+        ac_root,
+        user_dir.as_deref(),
+    );
+    info.wfx_enabled = info.active
+        && csp_ini_enabled(&weather_fx, "BASIC", "ENABLED", true)
+        && launcher_ctrl;
+    info.rain_fx_enabled = info.active && csp_ini_enabled(&rain_fx, "BASIC", "ENABLED", false);
+    info.snow_supported =
+        info.active && feature_supported(&manifest, "SNOW", ac_root, user_dir.as_deref());
+    info.extended_limits =
+        info.active && csp_ini_enabled(&weather_fx, "TWEAKS", "INCREASE_CONDITIONS_LIMITS", false);
+    info.active_style = weather_fx
+        .get("BASIC", "IMPLEMENTATION")
+        .map(strip_ini_comment)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("base")
+        .to_owned();
+    info.active_controller = weather_fx
+        .get("BASIC", "CONTROLLER")
+        .map(strip_ini_comment)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("base")
+        .to_owned();
+    info.styles = scan_weather_styles(ac_root);
+    info.controllers = scan_weather_controllers(ac_root);
+
+    // Choose the default static controller: respect user's configured controller if installed and static,
+    // else prefer `base`, else first static controller.
+    info.base_controller = info
+        .controllers
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(&info.active_controller) && c.follows_weather)
+        .or_else(|| info.controllers.iter().find(|c| c.id == "base"))
+        .or_else(|| info.controllers.iter().find(|c| c.follows_weather))
+        .map(|c| c.id.clone())
+        .unwrap_or_else(|| "base".into());
+
+    info
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

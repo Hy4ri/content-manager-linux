@@ -12,14 +12,111 @@ pub enum SessionType {
     Qualification = 2,
     Race = 3,
     Hotlap = 4,
+    TimeAttack = 5,
+    Drift = 6,
+    Drag = 7,
+}
+
+/// Spawn point used for Drift sessions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriftStart {
+    #[default]
+    Pit,
+    Start,
+}
+
+impl DriftStart {
+    pub fn spawn_set(self) -> &'static str {
+        match self {
+            Self::Pit => "PIT",
+            Self::Start => "START",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pit => "Pit lane",
+            Self::Start => "Starting line",
+        }
+    }
+}
+
+fn default_opponents() -> u32 {
+    7
+}
+
+fn default_ai_level() -> u32 {
+    95
+}
+
+fn default_laps() -> u32 {
+    5
+}
+
+fn default_weekend_practice() -> u32 {
+    15
+}
+
+fn default_weekend_qualifying() -> u32 {
+    15
+}
+
+fn default_drag_matches() -> u32 {
+    10
+}
+
+fn default_time_multiplier() -> f64 {
+    1.0
+}
+
+fn default_temp_coeff() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum Mode {
-    Practice { minutes: u32 },
+    Practice {
+        minutes: u32,
+    },
     Hotlap,
-    Race { laps: u32, opponents: u32, ai_level: u32, starting_position: u32 },
+    TrackDay {
+        #[serde(default)]
+        minutes: u32,
+        #[serde(default = "default_opponents")]
+        opponents: u32,
+        #[serde(default = "default_ai_level")]
+        ai_level: u32,
+    },
+    Race {
+        laps: u32,
+        opponents: u32,
+        ai_level: u32,
+        starting_position: u32,
+    },
+    RaceWeekend {
+        #[serde(default = "default_weekend_practice")]
+        practice_minutes: u32,
+        #[serde(default = "default_weekend_qualifying")]
+        qualifying_minutes: u32,
+        #[serde(default = "default_laps")]
+        laps: u32,
+        #[serde(default = "default_opponents")]
+        opponents: u32,
+        #[serde(default = "default_ai_level")]
+        ai_level: u32,
+    },
+    Drift {
+        #[serde(default)]
+        start: DriftStart,
+    },
+    Drag {
+        #[serde(default = "default_drag_matches")]
+        matches: u32,
+        #[serde(default = "default_ai_level")]
+        ai_level: u32,
+    },
 }
 
 impl Default for Mode {
@@ -28,23 +125,67 @@ impl Default for Mode {
     }
 }
 
+impl Mode {
+    pub fn has_ai(&self) -> bool {
+        matches!(
+            self,
+            Mode::TrackDay { .. } | Mode::Race { .. } | Mode::RaceWeekend { .. } | Mode::Drag { .. }
+        )
+    }
+
+    pub fn ai_level(&self) -> u32 {
+        match *self {
+            Mode::TrackDay { ai_level, .. }
+            | Mode::Race { ai_level, .. }
+            | Mode::RaceWeekend { ai_level, .. }
+            | Mode::Drag { ai_level, .. } => ai_level,
+            _ => 100,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Conditions {
-    /// Seconds since midnight. AC accepts roughly 08:00-18:00.
+    /// Seconds since midnight. Stock AC accepts 08:00-18:00; CSP `CONDITIONS_24H` unlocks 00:00-24:00.
     pub time_seconds: u32,
     pub ambient_c: f64,
     pub weather_id: String,
+    #[serde(default = "default_time_multiplier")]
     pub time_multiplier: f64,
+    /// Road temperature coefficient from `weather.ini` (`TEMPERATURE_COEFF`).
+    #[serde(default = "default_temp_coeff")]
+    pub weather_temp_coeff: f64,
+    /// When true, allow full 00:00-24:00 CSP sun angle range without clamping to 08:00-18:00.
+    pub csp_24h: bool,
+    /// Active CSP WeatherFX controller ID (`__CM_WEATHER_CONTROLLER`), e.g. `"base"`, `"base-live"`, `"pure"`, `"sol"`.
+    pub weather_controller: Option<String>,
+    /// Selected CSP `ac.WeatherType` ID (`__CM_WEATHER_TYPE`) when using a WeatherFX controller.
+    pub csp_weather_type: Option<i32>,
 }
 
 impl Default for Conditions {
     fn default() -> Self {
-        Self { time_seconds: 13 * 3600, ambient_c: 26.0, weather_id: "3_clear".into(), time_multiplier: 1.0 }
+        Self {
+            time_seconds: 13 * 3600,
+            ambient_c: 26.0,
+            weather_id: "3_clear".into(),
+            time_multiplier: 1.0,
+            weather_temp_coeff: 1.0,
+            csp_24h: false,
+            weather_controller: None,
+            csp_weather_type: None,
+        }
     }
 }
 
+/// Stock AC time-of-day bounds (08:00 to 18:00).
 pub const TIME_MIN: u32 = 8 * 3600;
 pub const TIME_MAX: u32 = 18 * 3600;
+
+/// Full 24-hour CSP time-of-day bounds (00:00 to 24:00).
+pub const TIME_MIN_24H: u32 = 0;
+pub const TIME_MAX_24H: u32 = 24 * 3600;
 
 pub fn sun_angle(seconds: f64) -> f64 {
     16.0 * (seconds - 46800.0) / 3600.0
@@ -72,14 +213,24 @@ pub fn road_temperature(seconds: f64, ambient: f64, weather_coefficient: f64) ->
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Opponent {
     pub car_id: String,
     pub skin_id: String,
     pub driver_name: String,
     pub nationality: String,
+    /// Per-car AI strength (50..=100). `None` inherits the session's `ai_level`.
+    pub ai_level: Option<u32>,
+    /// Per-car AI aggression (0..=100). `None` inherits `QuickDrive::ai_aggression`.
+    pub ai_aggression: Option<u32>,
+    /// Extra ballast in kilograms (0..=1000).
+    pub ballast: u32,
+    /// Air restrictor in percent (0..=100).
+    pub restrictor: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct QuickDrive {
     pub car_id: String,
     pub skin_id: String,
@@ -92,7 +243,11 @@ pub struct QuickDrive {
     pub penalties: bool,
     pub fixed_setup: bool,
     pub use_mph: bool,
-    /// Filled in by the caller for race mode (see [`pick_opponents`]).
+    /// Session-wide default AI aggression (0..=100) for opponents without a per-car override.
+    pub ai_aggression: u32,
+    /// True when `opponents` is a user-curated multi-car grid rather than auto-generated same-car AI.
+    pub custom_grid: bool,
+    /// Filled in by the caller for AI modes (see [`pick_opponents`]).
     pub opponents: Vec<Opponent>,
 }
 
@@ -104,7 +259,14 @@ const AI_NAMES: &[(&str, &str)] = &[
     ("Mikko Laine", "FIN"), ("Liam O'Brien", "IRL"), ("Anders Berg", "SWE"),
     ("Tomasz Nowak", "POL"), ("Lucas Moreau", "BEL"), ("Jack Taylor", "AUS"),
     ("Nico Weber", "AUT"), ("Ivan Petrov", "RUS"), ("Luca Bianchi", "SUI"),
+    ("Matteo Conti", "ITA"), ("Oliver Bennett", "GBR"), ("Felix Wagner", "GER"),
+    ("Hugo Laurent", "FRA"), ("Diego Morales", "ESP"), ("Haruto Tanaka", "JPN"),
 ];
+
+/// Returns a deterministic `(driver_name, nation_code)` pair for AI slot `index`.
+pub fn ai_driver_identity(index: usize) -> (&'static str, &'static str) {
+    AI_NAMES[index % AI_NAMES.len()]
+}
 
 /// Same car as the player, cycling through its other skins.
 pub fn pick_opponents(car_id: &str, player_skin: &str, skins: &[String], count: u32) -> Vec<Opponent> {
@@ -114,23 +276,57 @@ pub fn pick_opponents(car_id: &str, player_skin: &str, skins: &[String], count: 
     };
     (0..count as usize)
         .map(|i| {
-            let (name, nat) = AI_NAMES[i % AI_NAMES.len()];
+            let (name, nat) = ai_driver_identity(i);
             Opponent {
                 car_id: car_id.to_owned(),
                 skin_id: pool.get(i % pool.len().max(1)).map(|s| s.to_string()).unwrap_or_default(),
                 driver_name: name.to_owned(),
                 nationality: nat.to_owned(),
+                ai_level: None,
+                ai_aggression: None,
+                ballast: 0,
+                restrictor: 0,
             }
         })
         .collect()
 }
 
-fn session(file: &mut IniFile, name: &str, kind: SessionType, minutes: u32, spawn: &str) {
-    let s = file.section_mut("SESSION_0");
+fn write_session(
+    file: &mut IniFile,
+    index: usize,
+    name: &str,
+    kind: SessionType,
+    minutes: Option<u32>,
+    laps: Option<u32>,
+    spawn: &str,
+) {
+    let s = file.section_mut(&format!("SESSION_{index}"));
     s.set("NAME", name);
     s.set("TYPE", kind as u8);
-    s.set("DURATION_MINUTES", minutes);
+    if let Some(m) = minutes {
+        s.set("DURATION_MINUTES", m);
+    }
+    if let Some(l) = laps {
+        s.set("LAPS", l);
+    }
     s.set("SPAWN_SET", spawn);
+}
+
+fn write_opponents(file: &mut IniFile, opponents: &[Opponent], default_ai: u32, default_aggr: u32) {
+    for (i, o) in opponents.iter().enumerate() {
+        let c = file.section_mut(&format!("CAR_{}", i + 1));
+        c.set("MODEL", o.car_id.to_lowercase());
+        c.set("SKIN", o.skin_id.to_lowercase());
+        c.set("SETUP", "");
+        c.set("MODEL_CONFIG", "");
+        c.set("AI_LEVEL", o.ai_level.unwrap_or(default_ai).clamp(50, 100));
+        c.set("AI_AGGRESSION", o.ai_aggression.unwrap_or(default_aggr).clamp(0, 100));
+        c.set("DRIVER_NAME", &o.driver_name);
+        c.set("BALLAST", o.ballast.min(1000));
+        c.set("RESTRICTOR", o.restrictor.min(100));
+        c.set("NATIONALITY", &o.nationality);
+        c.set("NATION_CODE", &o.nationality);
+    }
 }
 
 /// Mirrors `Game.ClearUpIniFile`: turns off replay/online/benchmark modes and
@@ -147,7 +343,19 @@ pub fn clear_up(file: &mut IniFile) {
     file.section_mut("RESTART").set_bool("ACTIVE", false);
     file.section_mut("__PREVIEW_GENERATION").set_bool("ACTIVE", false);
     let lighting = file.section_mut("LIGHTING");
-    for k in ["__CM_WEATHER_TYPE", "__CM_WEATHER_CONTROLLER", "__CM_DATE", "__CM_DATE_USE_TIME", "__CM_WEATHER_HUMIDITY", "__CM_WEATHER_PRESSURE", "__CM_UNCLAMPED_SUN_ANGLE"] {
+    for k in [
+        "__CM_WEATHER_TYPE",
+        "__CM_WEATHER_CONTROLLER",
+        "__CM_DATE",
+        "__CM_DATE_USE_TIME",
+        "__CM_WEATHER_HUMIDITY",
+        "__CM_WEATHER_PRESSURE",
+        "__CM_UNCLAMPED_SUN_ANGLE",
+        "__TRACK_GEOTAG_LAT",
+        "__TRACK_GEOTAG_LONG",
+        "__TRACK_TIMEZONE_BASE_OFFSET",
+        "__TRACK_TIMEZONE_DTS",
+    ] {
         lighting.remove(k);
     }
     file.section_mut("RACE").remove("__CM_CUSTOM_MODE");
@@ -213,7 +421,7 @@ pub fn apply(file: &mut IniFile, q: &QuickDrive) {
     ghost.set_bool("ENABLED", false);
 
     let (virtual_laps, max_laps, starting_laps) = match q.mode {
-        Mode::Practice { .. } => (10, 30, 0),
+        Mode::Practice { .. } | Mode::TrackDay { .. } | Mode::RaceWeekend { .. } => (10, 30, 0),
         _ => (10, 1, 1),
     };
     let groove = file.section_mut("GROOVE");
@@ -222,43 +430,93 @@ pub fn apply(file: &mut IniFile, q: &QuickDrive) {
     groove.set("STARTING_LAPS", starting_laps);
 
     match &q.mode {
-        Mode::Practice { minutes } => session(file, "Practice", SessionType::Practice, *minutes, "PIT"),
-        Mode::Hotlap => session(file, "Hotlap", SessionType::Hotlap, 0, "HOTLAP_START"),
+        Mode::Practice { minutes } => {
+            write_session(file, 0, "Practice", SessionType::Practice, Some(*minutes), None, "PIT");
+        }
+        Mode::Hotlap => {
+            write_session(file, 0, "Hotlap", SessionType::Hotlap, Some(0), None, "HOTLAP_START");
+        }
+        Mode::TrackDay { minutes, ai_level, .. } => {
+            let race = file.section_mut("RACE");
+            race.set("CARS", q.opponents.len() + 1);
+            race.set("AI_LEVEL", ai_level);
+            write_session(file, 0, "Track Day", SessionType::Practice, Some(*minutes), None, "PIT");
+            write_opponents(file, &q.opponents, *ai_level, q.ai_aggression);
+        }
         Mode::Race { laps, ai_level, starting_position, .. } => {
             let race = file.section_mut("RACE");
             race.set("CARS", q.opponents.len() + 1);
             race.set("AI_LEVEL", ai_level);
             race.set("RACE_LAPS", laps);
-            session(file, "Quick Race", SessionType::Race, 0, "START");
-            let s = file.section_mut("SESSION_0");
-            s.set("LAPS", laps);
-            s.set("STARTING_POSITION", (*starting_position).clamp(1, q.opponents.len() as u32 + 1));
-            for (i, o) in q.opponents.iter().enumerate() {
-                let c = file.section_mut(&format!("CAR_{}", i + 1));
-                c.set("MODEL", o.car_id.to_lowercase());
-                c.set("SKIN", o.skin_id.to_lowercase());
-                c.set("SETUP", "");
-                c.set("MODEL_CONFIG", "");
-                c.set("AI_LEVEL", ai_level);
-                c.set("AI_AGGRESSION", 0);
-                c.set("DRIVER_NAME", &o.driver_name);
-                c.set("BALLAST", 0);
-                c.set("RESTRICTOR", 0);
-                c.set("NATIONALITY", &o.nationality);
-                c.set("NATION_CODE", &o.nationality);
+            write_session(file, 0, "Quick Race", SessionType::Race, Some(0), Some(*laps), "START");
+            file.section_mut("SESSION_0")
+                .set("STARTING_POSITION", (*starting_position).clamp(1, q.opponents.len() as u32 + 1));
+            write_opponents(file, &q.opponents, *ai_level, q.ai_aggression);
+        }
+        Mode::RaceWeekend { practice_minutes, qualifying_minutes, laps, ai_level, .. } => {
+            let race = file.section_mut("RACE");
+            race.set("CARS", q.opponents.len() + 1);
+            race.set("AI_LEVEL", ai_level);
+            race.set("RACE_LAPS", laps);
+            let mut idx = 0usize;
+            if *practice_minutes > 0 {
+                write_session(file, idx, "Practice", SessionType::Practice, Some(*practice_minutes), None, "PIT");
+                idx += 1;
             }
+            write_session(
+                file,
+                idx,
+                "Qualifying",
+                SessionType::Qualification,
+                Some((*qualifying_minutes).max(1)),
+                None,
+                "PIT",
+            );
+            idx += 1;
+            write_session(file, idx, "Race", SessionType::Race, Some(0), Some(*laps), "START");
+            write_opponents(file, &q.opponents, *ai_level, q.ai_aggression);
+        }
+        Mode::Drift { start } => {
+            write_session(file, 0, "Drift Session", SessionType::Drift, None, None, start.spawn_set());
+        }
+        Mode::Drag { matches, ai_level } => {
+            let opp_slice = if q.opponents.len() > 1 {
+                &q.opponents[..1]
+            } else {
+                &q.opponents[..]
+            };
+            let race = file.section_mut("RACE");
+            race.set("CARS", opp_slice.len() + 1);
+            race.set("AI_LEVEL", ai_level);
+            write_session(file, 0, "Drag Race", SessionType::Drag, None, None, "START");
+            file.section_mut("SESSION_0").set("MATCHES", (*matches).max(1));
+            write_opponents(file, opp_slice, *ai_level, q.ai_aggression);
         }
     }
 
     let c = &q.conditions;
-    let secs = c.time_seconds as f64;
+    let clamped_secs = if c.csp_24h {
+        c.time_seconds.clamp(TIME_MIN_24H, TIME_MAX_24H)
+    } else {
+        c.time_seconds.clamp(TIME_MIN, TIME_MAX)
+    };
+    let secs = clamped_secs as f64;
     let temp = file.section_mut("TEMPERATURE");
     temp.set("AMBIENT", format!("{:.0}", c.ambient_c));
-    temp.set("ROAD", format!("{:.0}", road_temperature(secs, c.ambient_c, 1.0)));
+    temp.set(
+        "ROAD",
+        format!("{:.0}", road_temperature(secs, c.ambient_c, c.weather_temp_coeff)),
+    );
     let lighting = file.section_mut("LIGHTING");
     lighting.set("SUN_ANGLE", format!("{:.2}", sun_angle(secs)));
     lighting.set("TIME_MULT", format!("{:.1}", c.time_multiplier));
     lighting.set("CLOUD_SPEED", "0.200");
+    if let Some(ctrl) = c.weather_controller.as_deref().filter(|s| !s.is_empty()) {
+        lighting.set("__CM_WEATHER_CONTROLLER", ctrl);
+        lighting.set("__CM_WEATHER_TYPE", c.csp_weather_type.unwrap_or(15));
+    } else if let Some(wtype) = c.csp_weather_type {
+        lighting.set("__CM_WEATHER_TYPE", wtype);
+    }
     file.section_mut("WEATHER").set("NAME", &c.weather_id);
     let wind = file.section_mut("WIND");
     wind.set("SPEED_KMH_MIN", 0);
