@@ -466,10 +466,7 @@ impl ModsView {
         let confirming = self.confirm_delete.as_ref() == Some(&key);
         let is_stock = m.origin == ModOrigin::Stock;
 
-        let kind_label = match m.kind {
-            Kind::Car => "Car",
-            Kind::Track => "Track",
-        };
+        let kind_label = m.kind.label();
         let detail_unit = match m.kind {
             Kind::Car => {
                 if m.detail_count == 1 {
@@ -485,6 +482,7 @@ impl ModsView {
                     format!("{} layouts", m.detail_count)
                 }
             }
+            _ => String::new(),
         };
 
         let mut meta_parts = vec![m.id.clone()];
@@ -702,7 +700,7 @@ impl Render for ModsView {
         };
 
         let mods_sub_tabs = sub_tabs(
-            ["Get mods", "Install", "Installed"]
+            ["Get mods", "Install", "Installed", "Apps"]
                 .into_iter()
                 .enumerate()
                 .map(|(i, lbl)| {

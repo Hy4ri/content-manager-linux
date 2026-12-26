@@ -256,7 +256,7 @@ impl Render for BrowserTabs {
             .collect::<Vec<_>>();
 
         let mods_sub_tabs = sub_tabs(
-            ["Get mods", "Install", "Installed"]
+            ["Get mods", "Install", "Installed", "Apps"]
                 .into_iter()
                 .enumerate()
                 .map(|(i, lbl)| {

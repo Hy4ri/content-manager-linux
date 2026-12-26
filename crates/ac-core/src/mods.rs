@@ -231,6 +231,7 @@ pub fn is_stock(kind: Kind, id: &str) -> bool {
     let table = match kind {
         Kind::Car => STOCK_CARS,
         Kind::Track => STOCK_TRACKS,
+        _ => return false,
     };
     table.binary_search(&lower.as_str()).is_ok()
 }
@@ -297,6 +298,12 @@ fn manifest_key(kind: Kind, id: &str) -> String {
     let prefix = match kind {
         Kind::Car => "car",
         Kind::Track => "track",
+        Kind::Skin => "skin",
+        Kind::PpFilter => "pp_filter",
+        Kind::PythonApp => "python_app",
+        Kind::LuaApp => "lua_app",
+        Kind::Weather => "weather",
+        Kind::Sound => "sound",
     };
     format!("{prefix}:{id}")
 }
@@ -594,6 +601,9 @@ pub fn scan(ac_root: &Path) -> ScanResult {
 /// Moves a car or track folder between `content/{cars,tracks}/<id>` and
 /// `content/.cm-rs-disabled/{cars,tracks}/<id>`.
 pub fn set_enabled(ac_root: &Path, kind: Kind, id: &str, enable: bool) -> Result<PathBuf> {
+    if !matches!(kind, Kind::Car | Kind::Track) {
+        bail!("unsupported mod kind for content toggle: {}", kind.label());
+    }
     validate_id(id)?;
     let (src_parent, dst_parent) = if enable {
         (disabled_parent(ac_root, kind), enabled_parent(ac_root, kind))
@@ -624,6 +634,9 @@ pub fn set_enabled(ac_root: &Path, kind: Kind, id: &str, enable: bool) -> Result
 /// Permanently deletes an installed mod folder and removes it from the manifest.
 /// Refuses to delete official Kunos stock content or symlinks.
 pub fn delete_mod(ac_root: &Path, kind: Kind, id: &str, enabled: bool) -> Result<()> {
+    if !matches!(kind, Kind::Car | Kind::Track) {
+        bail!("unsupported mod kind for content delete: {}", kind.label());
+    }
     validate_id(id)?;
     if is_stock(kind, id) {
         bail!("refusing to delete official Kunos stock content: {id}");

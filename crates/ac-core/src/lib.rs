@@ -6,6 +6,7 @@
 
 pub mod acd;
 pub mod ai_line;
+pub mod apps;
 pub mod bookmarks;
 pub mod browser_session;
 pub mod content;
