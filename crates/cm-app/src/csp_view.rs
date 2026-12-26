@@ -10,16 +10,20 @@ use std::path::PathBuf;
 use ac_core::csp::{self, CspConfig, Item, Kind};
 use ac_core::game_cfg::fmt_number;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, Entity, FontWeight, Render, ScrollHandle, SharedString,
-    Stateful, Window, div, prelude::*, px,
+    AnyElement, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight, Render, ScrollHandle,
+    SharedString, Stateful, Window, div, prelude::*, px,
 };
 
+use crate::icons;
 use crate::nav::{InputDevice, NavAction, PadKind};
 use crate::text_input::TextInput;
 use crate::theme;
-use crate::widgets::{button, button_pad, chip, focus_ring, panel, primary_button_pad, segmented};
+use crate::widgets::{
+    BadgeTone, SwitchSubTab, badge, button, button_icon_pad, chip, focus_ring, focus_ring_card,
+    panel, segmented, shorten_path, sub_tabs,
+};
 
-const MAX_W: f32 = 1120.;
+const MAX_W: f32 = theme::CONTENT_MAX_W;
 const CARD_MIN_W: f32 = 250.;
 const CARD_H: f32 = 116.;
 const GAP: f32 = 12.;
@@ -54,6 +58,8 @@ pub struct CspView {
     connected_pad: Option<PadKind>,
     message: Option<(String, bool)>,
 }
+
+impl EventEmitter<SwitchSubTab> for CspView {}
 
 impl CspView {
     pub fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
@@ -302,7 +308,20 @@ impl CspView {
         self.set_value(r, v, cx);
     }
 
-    fn save(&mut self, cx: &mut Context<Self>) {
+    /// Status text, error flag, and dirty flag for the global unified footer bar.
+    pub fn footer_state(&self) -> Option<(SharedString, bool, bool)> {
+        let c = self.cfg.as_ref()?;
+        let dirty = c.dirty_files();
+        let status: SharedString = match (&self.message, dirty.is_empty()) {
+            (Some((m, _)), _) => m.clone().into(),
+            (None, true) => "All changes saved".into(),
+            (None, false) => format!("Unsaved: {}", dirty.join(", ")).into(),
+        };
+        let err = self.message.as_ref().is_some_and(|(_, e)| *e);
+        Some((status, err, !dirty.is_empty()))
+    }
+
+    pub fn save(&mut self, cx: &mut Context<Self>) {
         let Some(c) = self.cfg.as_mut() else { return };
         self.message = Some(match c.save() {
             Ok(files) if files.is_empty() => ("Nothing to save.".into(), false),
@@ -312,7 +331,7 @@ impl CspView {
         cx.notify();
     }
 
-    fn revert(&mut self, cx: &mut Context<Self>) {
+    pub fn revert(&mut self, cx: &mut Context<Self>) {
         if let Some(c) = self.cfg.as_mut() {
             c.revert();
         }
@@ -463,6 +482,23 @@ impl CspView {
         self.input_device.shows_focus()
     }
 
+    fn settings_sub_tabs(&self, cx: &mut Context<Self>) -> Div {
+        let labels = ["Game", "CSP", "App"];
+        let items = labels
+            .iter()
+            .enumerate()
+            .map(|(i, lbl)| {
+                chip(("csp-subtab", i), *lbl, i == 1)
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(SwitchSubTab(i))))
+            })
+            .collect();
+        sub_tabs(
+            items,
+            self.pad_label(NavAction::SubPrev),
+            self.pad_label(NavAction::SubNext),
+        )
+    }
+
     fn header(&self, col_w: f32, cx: &mut Context<Self>) -> Div {
         let c = self.cfg.as_ref();
         let Some(m) = self.open else {
@@ -471,33 +507,45 @@ impl CspView {
                 .unwrap_or(0);
             let sub = match c {
                 Some(c) => format!(
-                    "{} · {} modules",
+                    "Custom Shaders Patch {} · {} modules",
                     c.version
                         .as_deref()
                         .map(|v| format!("v{v}"))
-                        .unwrap_or_else(|| "Unknown version".into()),
+                        .unwrap_or_else(|| "unknown version".into()),
                     c.modules.len()
                 ),
-                None => "Not installed".into(),
+                None => "Custom Shaders Patch · Not installed".into(),
             };
-            return panel()
+            return div()
                 .w(px(col_w))
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap_2p5()
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap_3()
+                        .gap_4()
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .child(div().text_xl().font_weight(FontWeight::BOLD).child("Custom Shaders Patch"))
-                                .child(div().text_sm().text_color(theme::muted()).child(sub)),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_4()
+                                        .child(
+                                            div()
+                                                .text_xl()
+                                                .font_weight(FontWeight::BOLD)
+                                                .child("Settings"),
+                                        )
+                                        .child(self.settings_sub_tabs(cx)),
+                                )
+                                .child(div().text_xs().text_color(theme::muted()).child(sub)),
                         )
                         .child(
                             div()
@@ -505,25 +553,28 @@ impl CspView {
                                 .items_center()
                                 .gap_2()
                                 .when(changed > 0, |d| {
-                                    d.child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(theme::muted())
-.child(format!("{changed} changed")),
-                                    )
+                                    d.child(badge(format!("{changed} changed"), BadgeTone::Accent))
                                 })
-                                .child(button_pad("csp-reload", "Reload", self.pad_label(NavAction::Search)).on_click(cx.listener(|this, _, _, cx| this.load(cx)))),
+                                .child(
+                                    button_icon_pad(
+                                        "csp-reload",
+                                        icons::REFRESH,
+                                        "Reload",
+                                        self.pad_label(NavAction::Search),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
+                                ),
                         ),
                 )
                 .when_some(c, |d, c| {
                     d.child(
                         div()
-                            .w(px(col_w - 26.))
+                            .w(px(col_w))
                             .text_xs()
-                            .text_color(theme::muted())
+                            .text_color(theme::faint())
                             .child(format!(
-                                "Your changes are saved to {} on top of CSP's defaults, which stay untouched.",
-                                c.user_dir.display()
+                                "Overrides save to {} while CSP defaults stay untouched.",
+                                shorten_path(&c.user_dir)
                             )),
                     )
                 });
@@ -542,8 +593,13 @@ impl CspView {
                     .items_center()
                     .gap_3()
                     .child(
-                        button_pad("csp-back", "‹ Back", self.pad_label(NavAction::Back))
-                            .on_click(cx.listener(|this, _, _, cx| this.close_module(cx))),
+                        button_icon_pad(
+                            "csp-back",
+                            icons::ARROW_LEFT,
+                            "Back",
+                            self.pad_label(NavAction::Back),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.close_module(cx))),
                     )
                     .child(
                         div()
@@ -553,28 +609,23 @@ impl CspView {
                             .flex_col()
                             .child(
                                 div()
-                                    .text_xl()
+                                    .text_lg()
                                     .font_weight(FontWeight::BOLD)
                                     .child(module.name.clone()),
                             )
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_xs()
                                     .text_color(theme::muted())
                                     .child(module.short.clone()),
                             ),
                     )
                     .when(changed > 0, |d| {
-                        d.child(
-                            div()
-                                .text_sm()
-                                .text_color(theme::muted())
-                                .child(format!("{changed} changed")),
-                        )
-                        .child(
-                            button("csp-reset", "Reset to defaults")
-                                .on_click(cx.listener(|this, _, _, cx| this.reset_module(cx))),
-                        )
+                        d.child(badge(format!("{changed} changed"), BadgeTone::Accent))
+                            .child(
+                                button("csp-reset", "Reset to defaults")
+                                    .on_click(cx.listener(|this, _, _, cx| this.reset_module(cx))),
+                            )
                     }),
             )
             .when(!module.description.is_empty(), |d| {
@@ -620,9 +671,9 @@ impl CspView {
                             .flex_col()
                             .justify_between()
                             .rounded(px(theme::RADIUS_MD))
-                            .bg(theme::panel())
+                            .bg(theme::surface())
                             .cursor_pointer()
-                            .hover(|s| s.bg(theme::panel_hover()))
+                            .hover(|s| s.bg(theme::raised()).border_color(theme::border_strong()))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.focus = i;
                                 this.open_module(i, cx);
@@ -655,26 +706,16 @@ impl CspView {
                                     .gap_2()
                                     .text_xs()
                                     .when_some(master, |d, on| {
-                                        d.child(
-                                            div()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(if on {
-                                                    theme::ok()
-                                                } else {
-                                                    theme::faint()
-                                                })
-                                                .child(if on { "● On" } else { "○ Off" }),
-                                        )
+                                        d.child(badge(
+                                            if on { "Active" } else { "Off" },
+                                            if on { BadgeTone::Ok } else { BadgeTone::Neutral },
+                                        ))
                                     })
                                     .when(changed > 0, |d| {
-                                        d.child(
-                                            div()
-                                                .text_color(theme::muted())
-                                                .child(format!("{changed} changed")),
-                                        )
+                                        d.child(badge(format!("{changed} changed"), BadgeTone::Accent))
                                     }),
                             );
-                        focus_ring(card, self.shows_focus() && self.focus == i)
+                        focus_ring_card(card, self.shows_focus() && self.focus == i)
                     }))
                     .into_any_element()
             })
@@ -686,7 +727,7 @@ impl CspView {
         div()
             .id(id)
             .w(px(col_w))
-            .bg(theme::panel())
+            .bg(theme::surface())
             .border_color(theme::border())
             .border_l_1()
             .border_r_1()
@@ -946,7 +987,14 @@ impl CspView {
                     })
                     .child(div().w(px(LABEL_W - 16.)).child(item.label.clone()))
                     .when(changed, |d| {
-                        d.child(div().text_color(theme::accent()).child("•"))
+                        d.child(
+                            div()
+                                .w(px(6.))
+                                .h(px(6.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(theme::accent()),
+                        )
                     });
                 let line = div()
                     .id(("csp-line", row_n))
@@ -980,7 +1028,7 @@ impl CspView {
                 out.push(
                     Self::part(("csp-row", row_n), col_w, Part::Middle)
                         .child(focus_ring(
-                            line.when(is_focus, |d| d.bg(theme::panel_hover())),
+                            line.when(is_focus, |d| d.bg(theme::raised())),
                             is_focus,
                         ))
                         .into_any_element(),
@@ -1004,12 +1052,7 @@ impl CspView {
         out
     }
 
-    fn footer(&self, col_w: f32, cx: &mut Context<Self>) -> Div {
-        let Some(c) = self.cfg.as_ref() else {
-            return div();
-        };
-        let dirty = c.dirty_files();
-        // The hovered (mouse) or focused (pad) option's explanation.
+    fn tooltip_strip(&self, col_w: f32) -> Div {
         let info_row = self.hovered.or_else(|| {
             self.shows_focus()
                 .then(|| self.rows().get(self.focus).copied())
@@ -1022,80 +1065,35 @@ impl CspView {
             }
             Some(t)
         });
-        let status: SharedString = match (&self.message, dirty.is_empty()) {
-            (Some((m, _)), _) => m.clone().into(),
-            (None, true) => format!("Saved in {}", c.user_dir.display()).into(),
-            (None, false) => format!("Unsaved: {}", dirty.join(", ")).into(),
-        };
-        let status_err = self.message.as_ref().is_some_and(|(_, e)| *e);
         div()
-            .w(px(col_w))
-            .mx_auto()
-            .flex()
-            .flex_col()
-            .gap_1()
+            .border_t_1()
+            .border_color(theme::border())
+            .bg(theme::surface())
             .py_2()
-            .when(self.open.is_some(), |d| {
-                d.child(
-                    div()
-                        .w(px(col_w))
-                        .h(px(32.))
-                        .overflow_hidden()
-                        .text_xs()
-                        .text_color(theme::muted())
-                        .line_clamp(2)
-                        .child(info.unwrap_or_else(|| {
-                            "Hover or focus an option to see what it does.".into()
-                        })),
-                )
-            })
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .truncate()
-                            .text_color(if status_err {
-                                theme::error()
-                            } else {
-                                theme::muted()
-                            })
-                            .child(if status_err {
-                                format!("⚠ {status}")
-                            } else {
-                                status.to_string()
-                            }),
-                    )
-                    .when(!dirty.is_empty(), |d| {
-                        d.child(
-                            button_pad("csp-revert", "Revert", self.pad_label(NavAction::Secondary))
-                                .on_click(cx.listener(|this, _, _, cx| this.revert(cx))),
-                        )
-                    })
-                    .child(
-                        primary_button_pad("csp-save", "Save", self.pad_label(NavAction::Primary))
-                            .when(dirty.is_empty(), |d| d.opacity(0.5))
-                            .when(!dirty.is_empty(), |d| {
-                                d.on_click(cx.listener(|this, _, _, cx| this.save(cx)))
-                            }),
-                    ),
+                    .w(px(col_w))
+                    .mx_auto()
+                    .h(px(32.))
+                    .overflow_hidden()
+                    .text_xs()
+                    .text_color(theme::muted())
+                    .line_clamp(2)
+                    .child(info.unwrap_or_else(|| {
+                        "Hover or focus an option to see what it does.".into()
+                    })),
             )
     }
 
     fn empty_state(&self, col_w: f32) -> Div {
         let (title, body) = match &self.error {
-            Some(e) => ("Couldn't read CSP settings".to_owned(), format!("⚠ {e}")),
+            Some(e) => ("Couldn't read CSP settings".to_owned(), e.clone()),
             None => (
                 "Custom Shaders Patch isn't installed".to_owned(),
                 format!(
                     "Extract a CSP release from acstuff.club/patch into {} so extension/ and dwrite.dll sit next to \
                      acs.exe, then press Reload. Races started from here load it automatically.",
-                    self.root.display()
+                    shorten_path(&self.root)
                 ),
             ),
         };
@@ -1155,14 +1153,8 @@ impl Render for CspView {
                     .pb_4()
                     .children(children),
             )
-            .when(self.cfg.is_some(), |d| {
-                d.child(
-                    div()
-                        .border_t_1()
-                        .border_color(theme::border())
-                        .bg(theme::sidebar())
-                        .child(self.footer(col_w, cx)),
-                )
+            .when(self.cfg.is_some() && self.open.is_some(), |d| {
+                d.child(self.tooltip_strip(col_w))
             })
     }
 }

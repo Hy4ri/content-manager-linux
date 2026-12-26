@@ -10,18 +10,23 @@ use gpui::{
     UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 
+use crate::icons;
 use crate::nav::{InputDevice, NavAction, PadKind};
 use crate::text_input::TextInput;
 use crate::theme;
-use crate::widgets::{button, button_pad, chip, focus_ring, panel, picture, primary_button, segmented};
+use crate::widgets::{
+    BadgeTone, SwitchSubTab, badge, button, button_icon_pad, button_pad, chip, danger_button,
+    filter_pill, focus_ring_card, panel, picture, primary_button, segmented, sub_tabs,
+};
 
-const MAX_W: f32 = 1120.;
+const MAX_W: f32 = theme::CONTENT_MAX_W;
 const ROW_H: f32 = 88.;
 const ROW_GAP: f32 = 8.;
 
 /// Emitted whenever a mod is enabled, disabled, or deleted so `CmApp` refreshes Quick Drive/Garage/Tracks.
 pub struct ModsChanged;
 impl EventEmitter<ModsChanged> for ModsView {}
+impl EventEmitter<SwitchSubTab> for ModsView {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ModsTarget {
@@ -108,7 +113,7 @@ pub struct ModsView {
 
 impl ModsView {
     pub fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| TextInput::new(cx, "Search mods by name, folder, author…", ""));
+        let search = cx.new(|cx| TextInput::new(cx, "Search mods…", ""));
         cx.observe(&search, |this, _, cx| {
             this.confirm_delete = None;
             this.refilter(cx);
@@ -487,43 +492,17 @@ impl ModsView {
         }
         let meta_line: SharedString = meta_parts.join(" · ").into();
 
-        let badge = |label: &'static str, bg: gpui::Rgba, fg: gpui::Rgba| {
-            div()
-                .flex_shrink_0()
-                .px_2()
-                .py(px(2.))
-                .rounded(px(theme::RADIUS_SM))
-                .bg(bg)
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(fg)
-                .child(label)
-        };
-
         let mut actions = div().flex().items_center().gap_2().flex_shrink_0();
         if confirming {
             actions = actions
                 .child(
-                    div()
-                        .id(("mod-confirm-del", item_idx))
-                        .flex()
-                        .items_center()
-                        .min_h(px(theme::MIN_TARGET_H))
-                        .px_3()
-                        .py_1()
-                        .rounded(px(theme::RADIUS_SM))
-                        .bg(theme::error())
-                        .text_color(theme::on_accent())
-                        .text_sm()
-                        .font_weight(FontWeight::BOLD)
-                        .cursor_pointer()
+                    danger_button(("mod-confirm-del", item_idx), "Confirm delete", true)
                         .when(self.working, |d| d.opacity(0.6))
                         .when(!self.working, |d| {
                             d.on_click(cx.listener(move |this, _, _, cx| {
                                 this.delete_item(item_idx, cx);
                             }))
-                        })
-                        .child("Confirm delete"),
+                        }),
                 )
                 .child(
                     button_pad(
@@ -554,8 +533,9 @@ impl ModsView {
                     }),
                 )
                 .child(
-                    button_pad(
+                    button_icon_pad(
                         ("mod-folder", item_idx),
+                        icons::FOLDER,
                         "Folder",
                         is_sel.then(|| self.pad_label(NavAction::Secondary)).flatten(),
                     )
@@ -565,28 +545,13 @@ impl ModsView {
                 );
             if !is_stock {
                 actions = actions.child(
-                    div()
-                        .id(("mod-delete", item_idx))
-                        .flex()
-                        .items_center()
-                        .min_h(px(theme::MIN_TARGET_H))
-                        .px_3()
-                        .py_1()
-                        .rounded(px(theme::RADIUS_SM))
-                        .border_1()
-                        .border_color(theme::error())
-                        .bg(theme::panel())
-                        .text_sm()
-                        .text_color(theme::error())
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme::panel_hover()))
+                    danger_button(("mod-delete", item_idx), "Delete", false)
                         .when(self.working, |d| d.opacity(0.6))
                         .when(!self.working, |d| {
                             d.on_click(cx.listener(move |this, _, _, cx| {
                                 this.delete_item(item_idx, cx);
                             }))
-                        })
-                        .child("Delete"),
+                        }),
                 );
             }
         }
@@ -616,6 +581,8 @@ impl ModsView {
                     .flex_shrink_0()
                     .rounded(px(theme::RADIUS_SM))
                     .bg(theme::bg())
+                    .border_1()
+                    .border_color(theme::border())
                     .overflow_hidden()
                     .flex()
                     .items_center()
@@ -643,12 +610,12 @@ impl ModsView {
                                     .truncate()
                                     .child(m.name.clone()),
                             )
-                            .child(badge(kind_label, theme::overlay(), theme::text()))
+                            .child(badge(kind_label, BadgeTone::Neutral))
                             .when(!m.enabled, |d| {
-                                d.child(badge("Disabled", theme::error(), theme::on_accent()))
+                                d.child(badge("Disabled", BadgeTone::Warn))
                             })
                             .when(is_stock, |d| {
-                                d.child(badge("Kunos", theme::raised(), theme::muted()))
+                                d.child(badge("Kunos", BadgeTone::Neutral))
                             }),
                     )
                     .child(
@@ -665,7 +632,7 @@ impl ModsView {
         div()
             .pb(px(ROW_GAP))
             .w_full()
-            .child(focus_ring(row, focused))
+            .child(focus_ring_card(row, focused))
             .into_any_element()
     }
 }
@@ -701,109 +668,127 @@ impl Render for ModsView {
             parts.join(" · ").into()
         };
 
-        let header = panel()
+        let mods_sub_tabs = sub_tabs(
+            ["Get mods", "Install", "Installed"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, lbl)| {
+                    chip(("mods-subtab", i), lbl, i == 2)
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(SwitchSubTab(i))))
+                })
+                .collect(),
+            self.pad_label(NavAction::SubPrev),
+            self.pad_label(NavAction::SubNext),
+        );
+
+        let header = div()
             .flex()
-            .flex_col()
+            .items_center()
+            .justify_between()
             .gap_3()
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("Installed mods"),
-                            )
-                            .child(div().text_sm().text_color(theme::muted()).child(summary)),
-                    )
+                    .flex_col()
+                    .gap_1()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_4()
                             .child(
-                                chip(
-                                    "mods-show-stock",
-                                    format!("Show stock ({stock_count})"),
-                                    self.show_stock,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_stock = !this.show_stock;
-                                    this.confirm_delete = None;
-                                    this.refilter(cx);
-                                })),
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("Mods"),
                             )
-                            .child(
-                                button_pad("mods-refresh", "Refresh", self.pad_label(NavAction::Search))
-                                    .when(self.loading || self.working, |d| d.opacity(0.6))
-                                    .when(!self.loading && !self.working, |d| {
-                                        d.on_click(cx.listener(|this, _, _, cx| {
-                                            this.refresh(cx);
-                                        }))
-                                    }),
-                            ),
-                    ),
+                            .child(mods_sub_tabs),
+                    )
+                    .child(div().text_xs().text_color(theme::muted()).child(summary)),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .flex_wrap()
-                    .child(segmented(
-                        [
-                            ModFilter::All,
-                            ModFilter::Cars,
-                            ModFilter::Tracks,
-                            ModFilter::Disabled,
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, f)| {
-                            chip(("mod-filter", i), f.label(), self.filter == f).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.filter = f;
-                                    this.confirm_delete = None;
-                                    this.refilter(cx);
-                                }),
-                            )
-                        })
-                        .collect(),
-                    ))
+                    .gap_2()
+                    .child(
+                        filter_pill(
+                            "mods-show-stock",
+                            format!("Stock ({stock_count})"),
+                            self.show_stock,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_stock = !this.show_stock;
+                            this.confirm_delete = None;
+                            this.refilter(cx);
+                        })),
+                    )
+                    .child(
+                        button_icon_pad(
+                            "mods-refresh",
+                            icons::REFRESH,
+                            "Refresh",
+                            self.pad_label(NavAction::Search),
+                        )
+                        .when(self.loading || self.working, |d| d.opacity(0.6))
+                        .when(!self.loading && !self.working, |d| {
+                            d.on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh(cx);
+                            }))
+                        }),
+                    ),
+            );
+
+        let toolbar = panel()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .flex_wrap()
+            .child(segmented(
+                [
+                    ModFilter::All,
+                    ModFilter::Cars,
+                    ModFilter::Tracks,
+                    ModFilter::Disabled,
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    chip(("mod-filter", i), f.label(), self.filter == f).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.filter = f;
+                            this.confirm_delete = None;
+                            this.refilter(cx);
+                        }),
+                    )
+                })
+                .collect(),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .w(px(260.))
-                                    .child(self.search.clone()),
-                            )
-                            .child(segmented(
-                                [ModSort::Name, ModSort::Newest, ModSort::Size]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, s)| {
-                                        chip(("mod-sort", i), s.label(), self.sort == s).on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.sort = s;
-                                                this.refilter(cx);
-                                            }),
-                                        )
-                                    })
-                                    .collect(),
-                            )),
-                    ),
+                            .w(px(260.))
+                            .child(self.search.clone()),
+                    )
+                    .child(segmented(
+                        [ModSort::Name, ModSort::Newest, ModSort::Size]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, s)| {
+                                chip(("mod-sort", i), s.label(), self.sort == s).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.sort = s;
+                                        this.refilter(cx);
+                                    }),
+                                )
+                            })
+                            .collect(),
+                    )),
             );
 
         let banner = self.warning.as_ref().map(|w| (w.clone(), true)).or_else(|| self.message.clone());
@@ -938,6 +923,7 @@ impl Render for ModsView {
                     .flex_col()
                     .gap_3()
                     .child(header)
+                    .child(toolbar)
                     .when_some(banner, |d, (text, is_err)| {
                         d.child(
                             div()

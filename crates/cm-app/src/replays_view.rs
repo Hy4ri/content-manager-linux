@@ -18,9 +18,13 @@ use gpui::{
 
 use crate::app::Content;
 use crate::events_view::Running;
+use crate::icons;
 use crate::nav::{InputDevice, NavAction, PadKind};
 use crate::theme;
-use crate::widgets::{button, chip, focus_ring, panel, picture, primary_button, section_title, track_map};
+use crate::widgets::{
+    BadgeTone, SwitchSubTab, badge, button_icon, chip, danger_button, focus_ring_card_bordered,
+    panel, picture, primary_button_icon, section_title, shorten_path, sub_tabs, track_map,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Source {
@@ -51,6 +55,7 @@ pub struct ReplaysView {
 }
 
 impl EventEmitter<Running> for ReplaysView {}
+impl EventEmitter<SwitchSubTab> for ReplaysView {}
 
 fn is_boundary_char(c: char) -> bool {
     matches!(c, '_' | '-' | '.' | ' ' | '/' | '\\')
@@ -465,10 +470,44 @@ impl ReplaysView {
         }
     }
 
+    fn pad_label(&self, a: NavAction) -> Option<&'static str> {
+        self.connected_pad.map(|p| p.input_device().label(a))
+    }
+
+    fn replays_sub_tabs(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let active = match self.source {
+            Source::Saved => 0,
+            Source::History => 1,
+        };
+        let items = ["Replays", "History"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, lbl)| {
+                chip(("replays-subtab", i), lbl, i == active)
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(SwitchSubTab(i))))
+            })
+            .collect();
+        sub_tabs(
+            items,
+            self.pad_label(NavAction::SubPrev),
+            self.pad_label(NavAction::SubNext),
+        )
+    }
+
     fn render_saved(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let shows_focus = self.input_device.shows_focus();
         let total_bytes: u64 = self.replays.iter().map(|r| r.size_bytes).sum();
         let replay_dir = replays::replays_dir(&self.root);
+
+        let count_label = if self.replays.len() == 1 {
+            format!("1 replay · {}", replays::format_size(total_bytes))
+        } else {
+            format!(
+                "{} replays · {}",
+                self.replays.len(),
+                replays::format_size(total_bytes)
+            )
+        };
 
         let header = div()
             .flex()
@@ -480,33 +519,33 @@ impl ReplaysView {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(section_title("Saved replays"))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme::muted())
-                            .child(format!(
-                                "{} file(s) · {}",
-                                self.replays.len(),
-                                replays::format_size(total_bytes)
-                            )),
-                    ),
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(div().text_xl().font_weight(FontWeight::BOLD).child("Replays"))
+                            .child(self.replays_sub_tabs(cx)),
+                    )
+                    .child(div().text_xs().text_color(theme::muted()).child(count_label)),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(button("replays-refresh", "Refresh").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.refresh(cx);
-                        },
-                    ))),
+                    .child(
+                        button_icon("replays-refresh", icons::REFRESH, "Refresh").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.refresh(cx);
+                            }),
+                        ),
+                    ),
             );
 
         let body = if self.replays.is_empty() {
             let folder_hint = match replay_dir {
-                Some(d) => format!("No replay files found in {}.", d.display()),
+                Some(d) => format!("No replay files found in {}.", shorten_path(&d)),
                 None => "AC Documents folder not found yet. Launch Assetto Corsa from Steam once so Proton creates its prefix.".into(),
             };
             panel()
@@ -541,24 +580,24 @@ impl ReplaysView {
                     "Delete"
                 };
 
-                let row = focus_ring(
+                let rest_border = if is_confirming {
+                    theme::error_border()
+                } else if is_selected {
+                    theme::active_pill_border()
+                } else {
+                    theme::border()
+                };
+
+                let row = focus_ring_card_bordered(
                     div()
                         .id(("replay-row", idx))
                         .w_full()
                         .p_3()
                         .rounded(px(theme::RADIUS_MD))
                         .bg(if is_selected {
-                            theme::selected()
+                            theme::active_pill()
                         } else {
                             theme::surface()
-                        })
-                        .border_1()
-                        .border_color(if is_confirming {
-                            theme::error()
-                        } else if is_selected {
-                            theme::accent()
-                        } else {
-                            theme::border()
                         })
                         .flex()
                         .items_center()
@@ -572,6 +611,7 @@ impl ReplaysView {
                             }
                         })),
                     shows_focus && is_selected,
+                    rest_border,
                 )
                 .child(
                     div()
@@ -604,10 +644,10 @@ impl ReplaysView {
                                         .child(title),
                                 )
                                 .when_some(item.session_kind.clone(), |d, kind| {
-                                    d.child(chip(("replay-kind", idx), kind, false))
+                                    d.child(badge(kind, BadgeTone::Neutral))
                                 })
                                 .when(is_temp, |d| {
-                                    d.child(chip(("replay-temp", idx), "temp", false))
+                                    d.child(badge("Temp", BadgeTone::Warn))
                                 }),
                         )
                         .child(
@@ -641,17 +681,21 @@ impl ReplaysView {
                         .items_center()
                         .gap_2()
                         .flex_shrink_0()
-                        .child(
-                            primary_button(("replay-launch", idx), "Launch").on_click(cx.listener(
-                                move |this, _, _, cx| {
+                        .child(if is_selected {
+                            primary_button_icon(("replay-launch", idx), icons::PLAY, "Launch", None)
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     this.selected = idx;
                                     this.launch_selected(cx);
-                                },
-                            )),
-                        )
+                                }))
+                        } else {
+                            button_icon(("replay-launch", idx), icons::PLAY, "Launch")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.selected = idx;
+                                    this.launch_selected(cx);
+                                }))
+                        })
                         .child(
-                            button(("replay-del", idx), delete_label)
-                                .when(is_confirming, |b| b.border_color(theme::error()))
+                            danger_button(("replay-del", idx), delete_label, is_confirming)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.request_or_confirm_delete(idx, cx);
                                 })),
@@ -668,6 +712,17 @@ impl ReplaysView {
     fn render_history(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let pbs = self.results.sorted_pbs();
 
+        let pb_label = if pbs.len() == 1 {
+            "1 personal best".to_string()
+        } else {
+            format!("{} personal bests", pbs.len())
+        };
+        let sess_label = if self.results.history.len() == 1 {
+            "1 recorded session".to_string()
+        } else {
+            format!("{} recorded sessions", self.results.history.len())
+        };
+
         let header = div()
             .flex()
             .items_center()
@@ -678,23 +733,28 @@ impl ReplaysView {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(section_title("Personal bests & race history"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(div().text_xl().font_weight(FontWeight::BOLD).child("Replays"))
+                            .child(self.replays_sub_tabs(cx)),
+                    )
                     .child(
                         div()
                             .text_xs()
                             .text_color(theme::muted())
-                            .child(format!(
-                                "{} personal best(s) · {} recorded session(s)",
-                                pbs.len(),
-                                self.results.history.len()
-                            )),
+                            .child(format!("{pb_label} · {sess_label}")),
                     ),
             )
-            .child(button("history-refresh", "Refresh").on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.refresh(cx);
-                },
-            )));
+            .child(
+                button_icon("history-refresh", icons::REFRESH, "Refresh").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.refresh(cx);
+                    },
+                )),
+            );
 
         let pb_section = if pbs.is_empty() {
             panel()
@@ -831,7 +891,7 @@ impl ReplaysView {
                     .child(div().w(px(92.0)).child("Source"))
                     .child(div().w(px(124.0)).child("Date")),
             );
-            for (idx, entry) in self.results.history.iter().take(100).enumerate() {
+            for entry in self.results.history.iter().take(100) {
                 let track = self.resolve_track(&entry.track);
                 let car = self.resolve_car(&entry.car);
                 let track_name = track
@@ -893,11 +953,10 @@ impl ReplaysView {
                         .child(div().w(px(44.0)).text_color(theme::muted()).child(laps))
                         .child(div().w(px(90.0)).text_color(theme::text()).child(best))
                         .child(
-                            div().w(px(92.0)).child(chip(
-                                ("hist-src", idx),
-                                format_source_label(&entry.source).to_owned(),
-                                false,
-                            )),
+                            div()
+                                .w(px(92.0))
+                                .flex()
+                                .child(badge(format_source_label(&entry.source), BadgeTone::Neutral)),
                         )
                         .child(
                             div()
@@ -951,11 +1010,18 @@ impl Render for ReplaysView {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .children(status_bar)
-            .child(content)
+            .px_4()
+            .py_4()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(theme::CONTENT_MAX_W))
+                    .mx_auto()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .children(status_bar)
+                    .child(content),
+            )
     }
 }

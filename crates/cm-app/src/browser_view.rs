@@ -24,9 +24,10 @@ use crate::browser_types::{
     BrowserDownload, BrowserKey, BrowserModifiers, BrowserMouseButton, BrowserSnapshot,
     DownloadStatus,
 };
+use crate::icons;
 use crate::text_input::TextInput;
 use crate::theme;
-use crate::widgets::{button, chip, primary_button};
+use crate::widgets::{button, chip, icon_button, icon_button_tinted, primary_button};
 
 /// A local start page, rendered by GPUI rather than a remote mod website.
 pub(crate) const DEFAULT_BROWSER_URL: &str = "about:blank";
@@ -245,14 +246,14 @@ impl BrowserView {
         };
 
         // Fetch latest frame if available
-        if let Some(frame) = engine.take_frame() {
-            if let Some(render_image) = frame_to_render_image(frame) {
-                if let Some(old) = self.cached_render_image.take() {
-                    self.retired_render_images.push(old);
-                }
-                self.cached_render_image = Some(Arc::new(render_image));
-                needs_notify = true;
+        if let Some(frame) = engine.take_frame()
+            && let Some(render_image) = frame_to_render_image(frame)
+        {
+            if let Some(old) = self.cached_render_image.take() {
+                self.retired_render_images.push(old);
             }
+            self.cached_render_image = Some(Arc::new(render_image));
+            needs_notify = true;
         }
 
         // Fetch latest snapshot (URL, navigation state, downloads, errors)
@@ -414,12 +415,12 @@ impl BrowserView {
         self.current_bounds = Some(bounds);
         self.current_scale = scale;
 
-        if changed {
-            if let Some(engine) = &self.engine {
-                let w = (f32::from(bounds.size.width) * scale).max(1.0).round() as u32;
-                let h = (f32::from(bounds.size.height) * scale).max(1.0).round() as u32;
-                engine.resize(w, h, scale);
-            }
+        if changed
+            && let Some(engine) = &self.engine
+        {
+            let w = (f32::from(bounds.size.width) * scale).max(1.0).round() as u32;
+            let h = (f32::from(bounds.size.height) * scale).max(1.0).round() as u32;
+            engine.resize(w, h, scale);
         }
     }
 
@@ -599,38 +600,45 @@ impl Render for BrowserView {
             .flex()
             .items_center()
             .gap_2()
-            .p_2()
-            .bg(theme::panel())
+            .px_3()
+            .py_1p5()
+            .bg(theme::surface())
             .border_b_1()
             .border_color(theme::border())
             .flex_shrink_0()
             // Back button
             .child(
-                button("browser-back", "◀")
-                    .when(!can_back, |d| d.text_color(theme::muted()))
+                icon_button("browser-back", icons::ARROW_LEFT, "Back")
+                    .when(!can_back, |d| d.opacity(0.4))
                     .when(can_back, |d| {
                         d.on_click(cx.listener(|this, _, _, cx| this.go_back(cx)))
                     }),
             )
             // Forward button
             .child(
-                button("browser-forward", "▶")
-                    .when(!can_fwd, |d| d.text_color(theme::muted()))
+                icon_button("browser-forward", icons::ARROW_RIGHT, "Forward")
+                    .when(!can_fwd, |d| d.opacity(0.4))
                     .when(can_fwd, |d| {
                         d.on_click(cx.listener(|this, _, _, cx| this.go_forward(cx)))
                     }),
             )
             // Reload / Stop button
             .child(
-                button("browser-reload", if is_loading { "✕" } else { "⟳" })
-                    .on_click(cx.listener(|this, _, _, cx| this.reload_or_stop(cx))),
+                icon_button(
+                    "browser-reload",
+                    if is_loading { icons::CLOSE } else { icons::REFRESH },
+                    if is_loading { "Stop" } else { "Reload" },
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.reload_or_stop(cx))),
             )
             .child(
-                button("browser-home", "Home").on_click(cx.listener(|this, _, _, cx| {
-                    this.address_input
-                        .update(cx, |input, cx| input.set_text(DEFAULT_BROWSER_URL, cx));
-                    this.submit_url(cx);
-                })),
+                icon_button("browser-home", icons::HOME, "Home").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.address_input
+                            .update(cx, |input, cx| input.set_text(DEFAULT_BROWSER_URL, cx));
+                        this.submit_url(cx);
+                    },
+                )),
             )
             // Address bar
             .child(
@@ -653,9 +661,29 @@ impl Render for BrowserView {
             )
             // Save / unsave the current page
             .child(
-                button("browser-star", if self.is_bookmarked() { "★" } else { "☆" })
-                    .when(self.is_bookmarked(), |d| d.text_color(theme::accent()))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_bookmark(cx))),
+                icon_button_tinted(
+                    "browser-star",
+                    if self.is_bookmarked() {
+                        icons::STAR_FILLED
+                    } else {
+                        icons::STAR
+                    },
+                    if self.is_bookmarked() {
+                        "Remove bookmark"
+                    } else {
+                        "Bookmark page"
+                    },
+                    if self.is_bookmarked() {
+                        theme::accent_text()
+                    } else {
+                        theme::text()
+                    },
+                )
+                .when(self.is_bookmarked(), |d| {
+                    d.bg(theme::accent_soft())
+                        .border_color(theme::accent_border())
+                })
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_bookmark(cx))),
             )
             // Bookmarks list
             .child(
@@ -692,7 +720,7 @@ impl Render for BrowserView {
                                 .py_1()
                                 .rounded_sm()
                                 .cursor_pointer()
-                                .hover(|s| s.bg(theme::panel_hover()))
+                                .hover(|s| s.bg(theme::raised()))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
@@ -736,7 +764,7 @@ impl Render for BrowserView {
                 .when(!is_home, |d| d.max_h(px(200.)))
                 .when(is_home, |d| d.flex_1().min_h_0().p_6())
                 .overflow_y_scroll()
-                .bg(theme::panel())
+                .bg(theme::surface())
                 .border_b_1()
                 .border_color(theme::border())
                 .flex_shrink_0()
@@ -769,7 +797,7 @@ impl Render for BrowserView {
                             .max_w(px(760.))
                             .mx_auto()
                             .child(
-                                "No bookmarks yet. Enter a URL above, then press ☆ to save a page.",
+                                "No bookmarks yet. Enter a URL above, then click the star icon to save a page.",
                             ),
                     )
                 })
@@ -797,9 +825,11 @@ impl Render for BrowserView {
                     .items_center()
                     .justify_between()
                     .px_3()
-                    .py_1()
-                    .bg(theme::error())
-                    .text_color(gpui::white())
+                    .py_1p5()
+                    .bg(theme::error_soft())
+                    .border_b_1()
+                    .border_color(theme::error_border())
+                    .text_color(theme::error())
                     .text_sm()
                     .flex_shrink_0()
                     .child(div().child(err.clone()))
@@ -964,7 +994,7 @@ impl Render for BrowserView {
                     .p_2()
                     .max_h(px(160.))
                     .overflow_y_scroll()
-                    .bg(theme::panel())
+                    .bg(theme::surface())
                     .border_t_1()
                     .border_color(theme::border())
                     .children(
@@ -987,11 +1017,13 @@ impl Render for BrowserView {
     }
 }
 
+type ViewportLayoutFn = Box<dyn Fn(Bounds<Pixels>, f32, &mut App)>;
+
 /// Helper element to paint CEF BGRA frames and measure viewport bounds
 struct BrowserViewportElement {
     image: Option<Arc<RenderImage>>,
     retired_images: Vec<Arc<RenderImage>>,
-    on_layout: Box<dyn Fn(Bounds<Pixels>, f32, &mut App)>,
+    on_layout: ViewportLayoutFn,
 }
 
 impl Element for BrowserViewportElement {
@@ -1092,7 +1124,7 @@ fn render_download_row(dl: BrowserDownload, cx: &mut Context<BrowserView>) -> An
         .justify_between()
         .px_3()
         .py_1()
-        .bg(theme::panel_hover())
+        .bg(theme::raised())
         .rounded_sm()
         .text_sm()
         .child(

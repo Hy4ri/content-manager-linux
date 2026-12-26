@@ -15,28 +15,34 @@ use ac_core::settings::{PickerView, Settings};
 use ac_core::doctor::{self, CheckStatus, DoctorReport};
 use ac_core::{acd, install, launch, mods, paths, update};
 use gpui::{
-    App, Bounds, BoxShadow, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    PathPromptOptions, Pixels, ScrollHandle, ScrollStrategy, SharedString, UniformListScrollHandle,
-    Window, canvas, deferred, div, img, point, prelude::*, px, relative, uniform_list,
+    App, Bounds, BoxShadow, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
+    KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, PathPromptOptions, Pixels, ScrollHandle, ScrollStrategy, SharedString,
+    UniformListScrollHandle, Window, canvas, deferred, div, img, linear_color_stop,
+    linear_gradient, point, prelude::*, px, relative, transparent_black, uniform_list,
 };
 
 use crate::browser_downloads::{download_base_dir, manage_archives};
 use crate::browser_tabs::BrowserTabs as BrowserView;
 use crate::browser_view::PreviewDownload;
 use crate::content_sort::{CarSort, TrackSort};
-use crate::events_view::{EventsView, Running};
 use crate::csp_view::CspView;
-use crate::online_view::{Installed, LaunchConfig, OnlineActivity, OnlineView, OpenBrowser, Source as OnlineSource};
-use crate::replays_view::{ReplayLaunchConfig, ReplaysView, Source as ReplaysSource};
-use crate::setups_view::SetupsView;
+use crate::events_view::{EventsView, Running};
+use crate::icons;
 use crate::mods_view::{ModsChanged, ModsNavigate, ModsTarget, ModsView};
 use crate::nav::{InputDevice, NavAction, PadKind};
+use crate::online_view::{
+    Installed, LaunchConfig, OnlineActivity, OnlineView, OpenBrowser, Source as OnlineSource,
+};
+use crate::replays_view::{ReplayLaunchConfig, ReplaysView, Source as ReplaysSource};
+use crate::setups_view::SetupsView;
 use crate::text_input::TextInput;
 use crate::theme;
 use crate::widgets::{
-    button, button_pad, chip, field, focus_ring, h_scroller, hint, hint_bar, pad_badge, panel,
-    picture, primary_button, primary_button_pad, section_title, segmented, track_map,
+    BadgeTone, SwitchSubTab, badge, button, button_icon, button_icon_pad, button_pad, car_badge,
+    check_pill, chip, danger_button, field, focus_ring, focus_ring_card, group_card, group_header,
+    h_scroller, hint, hint_bar, icon_button, pad_badge, panel, picture, primary_button_disabled,
+    primary_button_icon, section_title, segmented, shorten_path, stat_tile, sub_tabs, track_map,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,6 +81,31 @@ const TABS: [(&str, &[Page]); 9] = [
     ("Settings", &[Page::Game, Page::Csp, Page::Settings]),
 ];
 
+fn tab_icon(index: usize) -> &'static [u8] {
+    match index {
+        0 => icons::DRIVE,
+        1 => icons::ONLINE,
+        2 => icons::GARAGE,
+        3 => icons::TRACKS,
+        4 => icons::CAREER,
+        5 => icons::EVENTS,
+        6 => icons::REPLAYS,
+        7 => icons::MODS,
+        _ => icons::SETTINGS,
+    }
+}
+
+fn game_tab_icon(tab: Tab) -> &'static [u8] {
+    match tab {
+        Tab::Video => icons::MONITOR,
+        Tab::Audio => icons::VOLUME,
+        Tab::Assists => icons::SHIELD,
+        Tab::Gameplay => icons::SLIDERS,
+        Tab::Controls => icons::GAMEPAD,
+        Tab::Keys => icons::KEYBOARD,
+    }
+}
+
 fn page_label(page: Page) -> &'static str {
     match page {
         Page::Browser => "Get mods",
@@ -88,7 +119,7 @@ fn page_label(page: Page) -> &'static str {
         Page::OnlineRecent => "Recent",
         Page::QuickDrive => "Drive",
         Page::Presets => "Presets",
-        Page::Cars => "Garage",
+        Page::Cars => "Cars",
         Page::Setups => "Setups",
         Page::Tracks => "Tracks",
         Page::Career => "Career",
@@ -226,22 +257,21 @@ pub(crate) fn format_track_length(raw: &str) -> String {
     }
 }
 
-/// Height of the top tab bar and the footer hint bar (56 px each plus a 1 px border).
-const CHROME_H: f32 = 2. * 57.;
+/// Height of the single-row top bar (52 px) and unified footer bar (48 px) plus borders.
+const CHROME_H: f32 = theme::TOP_BAR_H + theme::FOOTER_H + 2.;
 /// Fixed width of the Drive page's session column.
-const DRIVE_SESSION_W: f32 = 460.;
+const DRIVE_SESSION_W: f32 = 420.;
 /// Time-of-day slider: arrow/d-pad step and the snap used while dragging with the mouse.
 const TIME_STEP_PAD: u32 = 15 * 60;
 const TIME_STEP_DRAG: u32 = 5 * 60;
 /// Hour labels under the time slider; must span `race::TIME_MIN..=TIME_MAX` evenly.
-const TIME_TICKS: [&str; 6] = ["08", "10", "12", "14", "16", "18"];
+const TIME_TICKS: [&str; 6] = ["08:00", "10:00", "12:00", "14:00", "16:00", "18:00"];
 /// Weather dropdown geometry, used to decide whether it opens below or above its button.
-const WEATHER_ROW_H: f32 = 36.;
+const WEATHER_ROW_H: f32 = 34.;
 const WEATHER_MENU_PAD: f32 = 6.;
 const WEATHER_MENU_MIN_W: f32 = 240.;
-/// Car card height that is not the picture: `p_3` padding, title block, two `gap_2` and the skin row
-/// (measured in a 1360x768 and a 1920x1080 screenshot).
-const DRIVE_CAR_CHROME_H: f32 = 24. + 78. + 16. + 40.;
+/// Car card chrome height plus Drive's compact top sub-header row (measured at 1360x768).
+const DRIVE_CAR_CHROME_H: f32 = 50. + 24. + 74. + 16. + 42.;
 
 /// Car picture and track thumbnail heights that fill the Drive page's left column.
 ///
@@ -249,16 +279,15 @@ const DRIVE_CAR_CHROME_H: f32 = 24. + 78. + 16. + 40.;
 /// no wider than the column at the 16:9 aspect of AC previews.
 fn drive_geometry(viewport_w: f32, viewport_h: f32) -> (f32, f32) {
     let page_h = viewport_h - CHROME_H - 2. * 16.;
-    // 108 px keeps the four text lines of the track card inside the thumbnail height.
-    let track_h = (page_h * 0.15).clamp(108., 150.);
-    let left_w = viewport_w - SIDEBAR_W - 2. * 16. - 16. - DRIVE_SESSION_W - 24.;
-    let car_h = (page_h - 12. - (track_h + 24.) - DRIVE_CAR_CHROME_H).min(left_w * 9. / 16.).max(180.);
+    let track_h = (page_h * 0.14).clamp(92., 132.);
+    let left_w = viewport_w - SIDEBAR_W - 2. * 20. - 16. - DRIVE_SESSION_W - 24.;
+    let car_h = (page_h - 12. - (track_h + 24.) - DRIVE_CAR_CHROME_H).min(left_w * 9. / 16.).max(170.);
     (car_h, track_h)
 }
 
 /// Garage / Tracks detail pages: header card plus a media card (preview over a variant strip)
 /// paired with an info card of the same height.
-const DETAIL_HEADER_H: f32 = 72.;
+const DETAIL_HEADER_H: f32 = 68.;
 const DETAIL_SIDE_MIN_W: f32 = 380.;
 const DETAIL_SIDE_MAX_W: f32 = 640.;
 /// Below this content width the info card drops under the media card.
@@ -323,27 +352,15 @@ fn layout_short_name(prefix: &str, name: &str) -> String {
     if short.is_empty() { name.to_owned() } else { short.to_owned() }
 }
 
-/// One spec in a two-column tile grid: small label over a large value.
-fn stat_tile(label: String, value: String) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .min_w_0()
-        .px_3()
-        .py_2()
-        .rounded(px(theme::RADIUS_SM))
-        .bg(theme::bg())
-        .child(div().text_xs().text_color(theme::faint()).child(label.to_uppercase()))
-        .child(div().text_lg().font_weight(FontWeight::BOLD).truncate().child(value))
-}
-
 fn tag_list(tags: &[String]) -> Div {
-    div().flex().flex_wrap().gap_1().children(tags.iter().map(|t| {
+    div().flex().flex_wrap().gap_1p5().children(tags.iter().map(|t| {
         div()
             .px_2()
             .py_0p5()
             .rounded(px(theme::RADIUS_SM))
             .bg(theme::raised())
+            .border_1()
+            .border_color(theme::border())
             .text_xs()
             .text_color(theme::muted())
             .child(t.clone())
@@ -570,8 +587,8 @@ fn two_lines(
         )
 }
 
-const INSTALL_MAX_W: f32 = 760.;
-const SETTINGS_MAX_W: f32 = 860.;
+const INSTALL_MAX_W: f32 = theme::CONTENT_MAX_W;
+const SETTINGS_MAX_W: f32 = theme::CONTENT_MAX_W;
 
 /// Horizontal space a `panel()` takes from its content: `p_3` on both sides plus the border.
 const PANEL_INSET: f32 = 2. * 12. + 2.;
@@ -587,7 +604,7 @@ fn text_w(main_w: f32, max_w: f32) -> f32 {
 }
 
 fn settings_column() -> Div {
-    div().w_full().max_w(px(SETTINGS_MAX_W)).mx_auto().px_4()
+    div().w_full().max_w(px(SETTINGS_MAX_W + 32.)).mx_auto().px_4()
 }
 
 /// A text input that takes the remaining width of a row.
@@ -830,19 +847,21 @@ impl CmApp {
                 .flex()
                 .flex_shrink_0()
                 .items_center()
-                .rounded(px(theme::RADIUS_SM))
-                .bg(theme::accent())
-                .text_color(theme::on_accent())
-                .text_sm()
+                .rounded_full()
+                .bg(theme::accent_soft())
+                .border_1()
+                .border_color(theme::accent_border())
+                .text_color(theme::accent_text())
+                .text_xs()
                 .child(
                     div()
                         .id("update-open")
                         .px_3()
-                        .py_1p5()
+                        .py_1()
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme::accent_hover()))
-                        .rounded_l(px(theme::RADIUS_SM))
-                        .font_weight(FontWeight::BOLD)
+                        .hover(|s| s.bg(theme::accent_border()))
+                        .rounded_l_full()
+                        .font_weight(FontWeight::SEMIBOLD)
                         .child(format!("Update {} available", release.tag))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Err(e) = mods::open_url(&url) {
@@ -854,13 +873,15 @@ impl CmApp {
                     div()
                         .id("update-dismiss")
                         .px_2()
-                        .py_1p5()
+                        .py_1()
+                        .flex()
+                        .items_center()
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme::accent_hover()))
-                        .rounded_r(px(theme::RADIUS_SM))
+                        .hover(|s| s.bg(theme::accent_border()))
+                        .rounded_r_full()
                         .border_l_1()
-                        .border_color(theme::on_accent_divider())
-                        .child("✕")
+                        .border_color(theme::accent_border())
+                        .child(icons::icon(icons::CLOSE, 12.).text_color(theme::accent_text()))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.new_release = None;
                             cx.notify();
@@ -933,10 +954,10 @@ impl CmApp {
             .iter()
             .position(|t| t.track_id == last.track_id && t.layout.layout_id == last.layout_id)
             .or((!c.tracks.is_empty()).then_some(0));
-        if !c.weather.iter().any(|w| w.id == self.weather_id) {
-            if let Some(w) = c.weather.first() {
-                self.weather_id = w.id.clone();
-            }
+        if !c.weather.iter().any(|w| w.id == self.weather_id)
+            && let Some(w) = c.weather.first()
+        {
+            self.weather_id = w.id.clone();
         }
     }
 
@@ -1054,16 +1075,15 @@ impl CmApp {
         let (Some(root), Some(q)) = (self.ac_root.clone(), self.quick_drive(cx)) else {
             return self.set_status("Pick a car and a track first.", true, cx);
         };
-        if self.mode == ModeKind::Race {
-            if let Some(t) = self.selected_track().and_then(|t| t.layout.pitboxes) {
-                if self.opponents + 1 > t {
-                    return self.set_status(
-                        format!("This track has only {t} pit boxes; lower the opponent count."),
-                        true,
-                        cx,
-                    );
-                }
-            }
+        if self.mode == ModeKind::Race
+            && let Some(t) = self.selected_track().and_then(|t| t.layout.pitboxes)
+            && self.opponents + 1 > t
+        {
+            return self.set_status(
+                format!("This track has only {t} pit boxes; lower the opponent count."),
+                true,
+                cx,
+            );
         }
         self.settings.last_quick_drive = Some(q.clone());
         if let Err(e) = self.settings.save() {
@@ -1458,14 +1478,14 @@ impl CmApp {
             prompt: Some("Select Assetto Corsa folder".into()),
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                if let Some(p) = paths.into_iter().next() {
-                    this.update(cx, |this, cx| {
-                        this.in_root
-                            .update(cx, |i, cx| i.set_text(p.display().to_string(), cx));
-                    })
-                    .ok();
-                }
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(p) = paths.into_iter().next()
+            {
+                this.update(cx, |this, cx| {
+                    this.in_root
+                        .update(cx, |i, cx| i.set_text(p.display().to_string(), cx));
+                })
+                .ok();
             }
         })
         .detach();
@@ -1497,6 +1517,10 @@ impl CmApp {
                 return;
             }
             this.preview_archive(event.0.clone(), cx);
+        })
+        .detach();
+        cx.subscribe_in(&browser, window, |this, _, event: &SwitchSubTab, window, cx| {
+            this.switch_sub_tab(event.0, window, cx);
         })
         .detach();
         self.browser = Some(browser);
@@ -1615,10 +1639,22 @@ impl CmApp {
                 this.busy = false;
                 match result {
                     Ok((files, manifest_warn)) => {
-                        let msg = if let Some(err) = manifest_warn {
-                            format!("Installed {n} item(s), {files} files (manifest warning: {err:#}).")
+                        let items_label = if n == 1 {
+                            "1 item".to_string()
                         } else {
-                            format!("Installed {n} item(s), {files} files.")
+                            format!("{n} items")
+                        };
+                        let files_label = if files == 1 {
+                            "1 file".to_string()
+                        } else {
+                            format!("{files} files")
+                        };
+                        let msg = if let Some(err) = manifest_warn {
+                            format!(
+                                "Installed {items_label}, {files_label} (manifest warning: {err:#})."
+                            )
+                        } else {
+                            format!("Installed {items_label}, {files_label}.")
                         };
                         this.set_status(msg, false, cx);
                         if let Some(mods_view) = &this.mods_view {
@@ -1820,18 +1856,28 @@ impl CmApp {
             }
             Kind::Choice(opts) => {
                 let known = opts.iter().any(|(v, _)| *v == value);
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
-                    .children(opts.iter().enumerate().map(|(j, (v, label))| {
+                let items: Vec<_> = opts
+                    .iter()
+                    .enumerate()
+                    .map(|(j, (v, label))| {
                         chip(("gs", base + j), *label, *v == value).on_click(set(
                             idx,
                             (*v).to_owned(),
                             cx,
                         ))
-                    }))
+                    })
+                    .collect();
+                let control = if opts.len() <= 6 {
+                    segmented(items)
+                } else {
+                    div().flex().flex_wrap().items_center().gap_1().children(items)
+                };
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(control)
                     .when(!known && !value.is_empty(), |d| {
                         d.child(
                             div()
@@ -1872,10 +1918,52 @@ impl CmApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .child(button(("gs", base), "−").on_click(step(idx, -1, cx)))
-                    .child(div().w(px(96.)).text_center().text_sm().child(shown))
-                    .child(button(("gs", base + 1), "+").on_click(step(idx, 1, cx)))
+                    .p(px(2.))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(theme::input_bg())
+                    .border_1()
+                    .border_color(theme::border_strong())
+                    .child(
+                        div()
+                            .id(("gs", base))
+                            .role(gpui::Role::Button)
+                            .aria_label("Decrease")
+                            .size(px(30.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::raised()))
+                            .child(icons::icon(icons::MINUS, 13.).text_color(theme::text()))
+                            .on_click(step(idx, -1, cx)),
+                    )
+                    .child(div().w(px(1.)).h(px(16.)).bg(theme::divider()))
+                    .child(
+                        div()
+                            .w(px(96.))
+                            .text_center()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child(shown),
+                    )
+                    .child(div().w(px(1.)).h(px(16.)).bg(theme::divider()))
+                    .child(
+                        div()
+                            .id(("gs", base + 1))
+                            .role(gpui::Role::Button)
+                            .aria_label("Increase")
+                            .size(px(30.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::raised()))
+                            .child(icons::icon(icons::PLUS, 13.).text_color(theme::text()))
+                            .on_click(step(idx, 1, cx)),
+                    )
                     .into_any_element()
             }
         }
@@ -1946,152 +2034,193 @@ impl CmApp {
 
     fn keybinds(&self, c: &GameConfig, cx: &mut Context<Self>) -> Vec<Div> {
         let mut panels: Vec<Div> = Vec::new();
-        let mut current = "";
-        for (i, b) in game_cfg::BINDS.iter().enumerate() {
-            if b.group != current {
-                current = b.group;
-                panels.push(
-                    panel()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(section_title(b.group)),
-                );
+        let mut i = 0;
+        while i < game_cfg::BINDS.len() {
+            let group = game_cfg::BINDS[i].group;
+            let start = i;
+            while i < game_cfg::BINDS.len() && game_cfg::BINDS[i].group == group {
+                i += 1;
             }
-            let capturing = self.capturing == Some(i);
-            let bound = c.bind(b);
-            let label = if capturing {
-                "Press a key… (Esc cancels)".to_string()
-            } else {
-                bound.map(game_cfg::vk_name).unwrap_or_else(|| "—".into())
-            };
-            let mut conflicts = c.conflicts(b);
-            conflicts.extend(c.pad_conflicts(b));
-            let pad_capturing = self.pad_capturing == Some(i);
-            let pad = c.pad(b);
-            let pad_cell = match b.pad_note() {
-                Some(note) => div()
-                    .w(px(200.))
+            let mut card = group_card().child(group_header(group, None));
+            for idx in start..i {
+                let b = &game_cfg::BINDS[idx];
+                let divided = idx + 1 < i;
+                let capturing = self.capturing == Some(idx);
+                let bound = c.bind(b);
+                let label = if capturing {
+                    "Press a key… (Esc cancels)".to_string()
+                } else {
+                    bound.map(game_cfg::vk_name).unwrap_or_else(|| "—".into())
+                };
+                let mut conflicts = c.conflicts(b);
+                conflicts.extend(c.pad_conflicts(b));
+                let pad_capturing = self.pad_capturing == Some(idx);
+                let pad = c.pad(b);
+                let pad_cell = match b.pad_note() {
+                    Some(note) => div()
+                        .w(px(196.))
+                        .px_2()
+                        .text_xs()
+                        .text_color(theme::muted())
+                        .child(note)
+                        .into_any_element(),
+                    None => div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .id(("pad", idx))
+                                .w(px(130.))
+                                .min_h(px(theme::MIN_TARGET_H))
+                                .px_3()
+                                .py_1()
+                                .flex()
+                                .items_center()
+                                .rounded(px(theme::RADIUS_SM))
+                                .border_1()
+                                .text_sm()
+                                .cursor_pointer()
+                                .when(pad_capturing, |d| {
+                                    d.bg(theme::accent_soft())
+                                        .border_color(theme::accent())
+                                        .text_color(theme::accent_text())
+                                })
+                                .when(!pad_capturing, |d| {
+                                    d.border_color(theme::border_strong())
+                                        .bg(theme::input_bg())
+                                        .hover(|s| s.bg(theme::raised()))
+                                })
+                                .when(pad.is_none() && !pad_capturing, |d| {
+                                    d.text_color(theme::muted())
+                                })
+                                .child(if pad_capturing {
+                                    "Press button…".to_string()
+                                } else {
+                                    pad.map(|p| game_cfg::pad_label(p).to_owned())
+                                        .unwrap_or_else(|| "—".into())
+                                })
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.start_pad_capture(idx, cx)
+                                    }),
+                                ),
+                        )
+                        .when(pad.is_some(), |d| {
+                            d.child(button(("unpad", idx), "Clear").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if let Some(c) = this.game_cfg.as_mut() {
+                                        c.set_pad(&game_cfg::BINDS[idx], None);
+                                    }
+                                    cx.notify();
+                                },
+                            )))
+                        })
+                        .into_any_element(),
+                };
+                let key_button = div()
+                    .id(("bind", idx))
+                    .w(px(164.))
+                    .min_h(px(theme::MIN_TARGET_H))
                     .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .rounded(px(theme::RADIUS_SM))
+                    .border_1()
                     .text_sm()
-                    .text_color(theme::muted())
-                    .child(note)
-                    .into_any_element(),
-                None => div()
+                    .cursor_pointer()
+                    .when(capturing, |d| {
+                        d.bg(theme::accent_soft())
+                            .border_color(theme::accent())
+                            .text_color(theme::accent_text())
+                    })
+                    .when(!capturing, |d| {
+                        d.border_color(theme::border_strong())
+                            .bg(theme::input_bg())
+                            .hover(|s| s.bg(theme::raised()))
+                    })
+                    .when(bound.is_none() && !capturing, |d| {
+                        d.text_color(theme::muted())
+                    })
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.capturing = Some(idx);
+                        this.pad_capturing = None;
+                        this.pad_task = None;
+                        window.focus(&this.capture_focus, cx);
+                        cx.notify();
+                    }));
+                let row = div()
+                    .px_4()
+                    .py_2()
+                    .min_h(px(44.))
                     .flex()
                     .items_center()
                     .gap_2()
+                    .when(divided, |d| d.border_b_1().border_color(theme::divider()))
                     .child(
                         div()
-                            .id(("pad", i))
-                            .w(px(140.))
-                            .px_3()
-                            .py_1()
-                            .rounded_sm()
-                            .border_1()
+                            .w(px(164.))
+                            .flex_shrink_0()
                             .text_sm()
-                            .cursor_pointer()
-                            .when(pad_capturing, |d| {
-                                d.border_color(theme::accent()).text_color(theme::accent())
-                            })
-                            .when(!pad_capturing, |d| {
-                                d.border_color(theme::border())
-                                    .bg(theme::panel())
-                                    .hover(|s| s.bg(theme::panel_hover()))
-                            })
-                            .when(pad.is_none() && !pad_capturing, |d| {
-                                d.text_color(theme::muted())
-                            })
-                            .child(if pad_capturing {
-                                "Press a button…".to_string()
-                            } else {
-                                pad.map(|p| game_cfg::pad_label(p).to_owned())
-                                    .unwrap_or_else(|| "—".into())
-                            })
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.start_pad_capture(i, cx)),
-                            ),
+                            .text_color(theme::muted())
+                            .child(b.label),
                     )
-                    .when(pad.is_some(), |d| {
-                        d.child(button(("unpad", i), "Clear").on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                if let Some(c) = this.game_cfg.as_mut() {
-                                    c.set_pad(&game_cfg::BINDS[i], None);
-                                }
-                                cx.notify();
-                            },
-                        )))
-                    })
-                    .into_any_element(),
-            };
-            let key_button = div()
-                .id(("bind", i))
-                .w(px(200.))
-                .px_3()
-                .py_1()
-                .rounded_sm()
-                .border_1()
-                .text_sm()
-                .cursor_pointer()
-                .when(capturing, |d| {
-                    d.border_color(theme::accent()).text_color(theme::accent())
-                })
-                .when(!capturing, |d| {
-                    d.border_color(theme::border())
-                        .bg(theme::panel())
-                        .hover(|s| s.bg(theme::panel_hover()))
-                })
-                .when(bound.is_none() && !capturing, |d| {
-                    d.text_color(theme::muted())
-                })
-                .child(label)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.capturing = Some(i);
-                    this.pad_capturing = None;
-                    this.pad_task = None;
-                    window.focus(&this.capture_focus, cx);
-                    cx.notify();
-                }));
-            let row = div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .min_h(px(28.))
-                .child(
-                    div()
-                        .w(px(170.))
-                        .flex_shrink_0()
-                        .text_sm()
-                        .text_color(theme::muted())
-                        .child(b.label),
-                )
-                .child(key_button)
-                .child(div().w(px(56.)).flex_shrink_0().child(if bound.is_some() {
-                    button(("unbind", i), "Clear")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.capturing = Some(i);
-                            this.assign_key(None, cx);
-                        }))
-                        .into_any_element()
-                } else {
-                    div().into_any_element()
-                }))
-                .child(pad_cell)
-                .when(!conflicts.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::error())
-                            .child(format!("also {}", conflicts.join(", "))),
-                    )
-                });
-            let last = panels.pop().unwrap();
-            panels.push(last.child(row));
+                    .child(key_button)
+                    .child(div().w(px(62.)).flex_shrink_0().child(if bound.is_some() {
+                        button(("unbind", idx), "Clear")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.capturing = Some(idx);
+                                this.assign_key(None, cx);
+                            }))
+                            .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    }))
+                    .child(pad_cell)
+                    .when(!conflicts.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::error())
+                                .child(format!("also {}", conflicts.join(", "))),
+                        )
+                    });
+                card = card.child(row);
+            }
+            panels.push(card);
         }
         panels
     }
 
     fn game_page(&self, text_w: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(div().text_xl().font_weight(FontWeight::BOLD).child("Settings"))
+                            .child(self.sub_tabs_control(cx)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::muted())
+                            .child("Assetto Corsa game configuration"),
+                    ),
+            );
+
         let Some(c) = self.game_cfg.as_ref() else {
             let msg = self.game_error.clone().unwrap_or_else(|| "Loading…".into());
             return div()
@@ -2102,82 +2231,131 @@ impl CmApp {
                         .py_4()
                         .flex()
                         .flex_col()
-                        .gap_2()
+                        .gap_3()
+                        .child(header)
                         .child(
-                            div()
-                                .text_xl()
-                                .font_weight(FontWeight::BOLD)
-                                .child("Game settings"),
-                        )
-                        .child(div().text_sm().text_color(theme::error()).child(msg)),
+                            panel()
+                                .p_4()
+                                .text_sm()
+                                .text_color(theme::error())
+                                .child(msg),
+                        ),
                 );
         };
 
-        let tabs = segmented(
-            Tab::ALL
-                .iter()
-                .map(|&t| {
-                    chip(t.label(), t.label(), self.game_tab == t).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.game_tab = t;
-                            this.capturing = None;
-                            this.pad_capturing = None;
-                            this.pad_task = None;
-                            cx.notify();
-                        },
-                    ))
-                })
-                .collect(),
-        );
-        let tabs_row = div()
+        let left_nav = div()
+            .w(px(184.))
+            .flex_shrink_0()
             .flex()
-            .items_center()
-            .gap_2()
-            .child(tabs)
+            .flex_col()
+            .gap_1()
             .when_some(self.pad_label(NavAction::Secondary), |d, lbl| {
-                d.child(pad_badge(lbl))
-            });
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_2p5()
+                        .pb_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::faint())
+                                .child("SECTIONS"),
+                        )
+                        .child(pad_badge(lbl)),
+                )
+            })
+            .children(Tab::ALL.iter().enumerate().map(|(ti, &t)| {
+                let active = self.game_tab == t;
+                div()
+                    .id(("game-sec", ti))
+                    .role(gpui::Role::Button)
+                    .aria_label(t.label())
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .min_h(px(theme::MIN_TARGET_H))
+                    .px_3()
+                    .rounded(px(theme::RADIUS_SM))
+                    .border_1()
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(theme::active_pill())
+                            .border_color(theme::active_pill_border())
+                            .text_color(theme::text())
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!active, |d| {
+                        d.border_color(transparent_black())
+                            .text_color(theme::muted())
+                            .hover(|s| s.bg(theme::surface()).text_color(theme::text()))
+                    })
+                    .child(
+                        icons::icon(game_tab_icon(t), 15.).text_color(if active {
+                            theme::accent()
+                        } else {
+                            theme::muted()
+                        }),
+                    )
+                    .child(t.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.game_tab = t;
+                        this.capturing = None;
+                        this.pad_capturing = None;
+                        this.pad_task = None;
+                        cx.notify();
+                    }))
+            }));
 
-        let mut panels: Vec<Div> = Vec::new();
-        let mut current = "";
-        for (idx, s) in self
+        let filtered: Vec<(usize, &Setting)> = self
             .game_settings
             .iter()
             .enumerate()
             .filter(|(_, s)| s.tab == self.game_tab)
-        {
-            if s.group != current {
-                current = s.group;
-                panels.push(
-                    panel()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(section_title(s.group)),
-                );
+            .collect();
+
+        let mut panels: Vec<Div> = Vec::new();
+        let mut i = 0;
+        while i < filtered.len() {
+            let group_name = filtered[i].1.group;
+            let start = i;
+            while i < filtered.len() && filtered[i].1.group == group_name {
+                i += 1;
             }
-            let row = div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .min_h(px(28.))
-                .child(
-                    div()
-                        .w(px(170.))
-                        .flex_shrink_0()
-                        .text_sm()
-                        .text_color(theme::muted())
-                        .child(s.label),
-                )
-                .child(self.game_control(idx, s, c, cx));
-            let last = panels.pop().unwrap();
-            panels.push(last.child(row));
+            let mut card = group_card().child(group_header(group_name, None));
+            for (offset, &(idx, s)) in filtered[start..i].iter().enumerate() {
+                let divided = offset + 1 < (i - start);
+                let row = div()
+                    .px_4()
+                    .py_2()
+                    .min_h(px(44.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .when(divided, |d| d.border_b_1().border_color(theme::divider()))
+                    .child(
+                        div()
+                            .w(px(180.))
+                            .flex_shrink_0()
+                            .text_sm()
+                            .text_color(theme::muted())
+                            .child(s.label),
+                    )
+                    .child(self.game_control(idx, s, c, cx));
+                card = card.child(row);
+            }
+            panels.push(card);
         }
         if self.game_tab == Tab::Keys {
+            let hint_w = (text_w - 200. - PANEL_INSET).max(200.);
             panels.push(
                 panel().child(
                     div()
-                        .w(px(text_w - PANEL_INSET))
+                        .w(px(hint_w))
                         .text_sm()
                         .text_color(theme::muted())
                         .child(
@@ -2190,36 +2368,6 @@ impl CmApp {
             panels.extend(self.keybinds(c, cx));
         }
 
-        let dirty = c.dirty_files();
-        let footer = settings_column()
-            .flex()
-            .items_center()
-            .gap_3()
-            .py_2()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_sm()
-                    .text_color(theme::muted())
-                    .truncate()
-                    .child(if dirty.is_empty() {
-                        format!("Saved in {}", c.dir.display())
-                    } else {
-                        format!("Unsaved: {}", dirty.join(", "))
-                    }),
-            )
-            .when(!dirty.is_empty(), |d| {
-                d.child(button("game-revert", "Revert").on_click(cx.listener(Self::revert_game)))
-            })
-            .child(
-                primary_button_pad("game-save", "Save", self.pad_label(NavAction::Primary))
-                    .when(dirty.is_empty(), |d| d.opacity(0.5))
-                    .when(!dirty.is_empty(), |d| {
-                        d.on_click(cx.listener(Self::save_game))
-                    }),
-            );
-
         div()
             .id("game")
             .track_focus(&self.capture_focus)
@@ -2228,34 +2376,30 @@ impl CmApp {
             .flex()
             .flex_col()
             .size_full()
+            .overflow_y_scroll()
             .child(
-                div()
-                    .id("game-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
+                settings_column()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .py_4()
+                    .child(header)
                     .child(
-                        settings_column()
+                        div()
                             .flex()
-                            .flex_col()
-                            .gap_3()
-                            .py_4()
+                            .items_start()
+                            .gap_4()
+                            .child(left_nav)
                             .child(
                                 div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("Game settings"),
-                            )
-                            .child(tabs_row)
-                            .children(panels),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3()
+                                    .children(panels),
+                            ),
                     ),
-            )
-            .child(
-                div()
-                    .border_t_1()
-                    .border_color(theme::border())
-                    .bg(theme::sidebar())
-                    .child(footer),
             )
     }
 
@@ -2313,6 +2457,10 @@ impl CmApp {
                 this.goto_page(target, window, cx);
             })
             .detach();
+            cx.subscribe_in(&view, window, |this, _, event: &SwitchSubTab, window, cx| {
+                this.switch_sub_tab(event.0, window, cx);
+            })
+            .detach();
             view.update(cx, |v, cx| {
                 v.set_input_device(self.input_device, cx);
                 v.set_connected_pad(self.connected_pad, cx);
@@ -2326,7 +2474,7 @@ impl CmApp {
         }
     }
 
-    fn ensure_csp(&mut self, cx: &mut Context<Self>) {
+    fn ensure_csp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.ac_root.clone() else { return };
         if self.csp_view.as_ref().is_some_and(|v| v.read(cx).root != root) {
             self.csp_view = None;
@@ -2340,6 +2488,10 @@ impl CmApp {
             }),
             None => {
                 let view = cx.new(|cx| CspView::new(root, cx));
+                cx.subscribe_in(&view, window, |this, _, event: &SwitchSubTab, window, cx| {
+                    this.switch_sub_tab(event.0, window, cx);
+                })
+                .detach();
                 view.update(cx, |v, cx| {
                     v.set_input_device(device, cx);
                     v.set_connected_pad(pad, cx);
@@ -2402,6 +2554,10 @@ impl CmApp {
                     cx.notify();
                 })
                 .detach();
+                cx.subscribe_in(&view, window, |this, _, event: &SwitchSubTab, window, cx| {
+                    this.switch_sub_tab(event.0, window, cx);
+                })
+                .detach();
                 view.update(cx, |v, cx| {
                     v.set_input_device(device, cx);
                     v.set_connected_pad(pad, cx);
@@ -2412,7 +2568,7 @@ impl CmApp {
         }
     }
 
-    fn ensure_replays(&mut self, source: ReplaysSource, cx: &mut Context<Self>) {
+    fn ensure_replays(&mut self, source: ReplaysSource, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.ac_root.clone() else { return };
         if self.replays_view.as_ref().is_some_and(|v| v.read(cx).root != root) && !self.game_running {
             self.replays_view = None;
@@ -2445,6 +2601,10 @@ impl CmApp {
                     cx.notify();
                 })
                 .detach();
+                cx.subscribe_in(&view, window, |this, _, event: &SwitchSubTab, window, cx| {
+                    this.switch_sub_tab(event.0, window, cx);
+                })
+                .detach();
                 view.update(cx, |v, cx| {
                     v.set_input_device(device, cx);
                     v.set_connected_pad(pad, cx);
@@ -2455,7 +2615,7 @@ impl CmApp {
         }
     }
 
-    fn ensure_setups(&mut self, cx: &mut Context<Self>) {
+    fn ensure_setups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.ac_root.clone() else { return };
         if self.setups_view.as_ref().is_some_and(|v| v.read(cx).root != root) {
             self.setups_view = None;
@@ -2477,6 +2637,10 @@ impl CmApp {
             None => {
                 let content = self.content.clone();
                 let view = cx.new(|cx| SetupsView::new(root, content, active_car, active_track, cx));
+                cx.subscribe_in(&view, window, |this, _, event: &SwitchSubTab, window, cx| {
+                    this.switch_sub_tab(event.0, window, cx);
+                })
+                .detach();
                 view.update(cx, |v, cx| {
                     v.set_input_device(device, cx);
                     v.set_connected_pad(pad, cx);
@@ -2567,32 +2731,63 @@ impl CmApp {
     }
 
     fn presets_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let save_row = div()
+        let count_text = if self.presets.len() == 1 {
+            "1 saved combination".to_string()
+        } else {
+            format!("{} saved combinations", self.presets.len())
+        };
+        let header = div()
             .flex()
             .items_center()
-            .gap_2()
+            .justify_between()
+            .gap_4()
             .child(
                 div()
-                    .w(px(300.))
-                    .px_2()
-                    .py_1()
-                    .rounded(px(theme::RADIUS_SM))
-                    .bg(theme::raised())
-                    .border_1()
-                    .border_color(theme::border())
-                    .child(self.preset_name_input.clone()),
-            )
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(div().text_xl().font_weight(FontWeight::BOLD).child("Drive"))
+                            .child(self.sub_tabs_control(cx)),
+                    )
+                    .child(div().text_xs().text_color(theme::muted()).child(count_text)),
+            );
+
+        let save_card = panel()
+            .flex()
+            .items_center()
+            .gap_2p5()
+            .child(div().w(px(340.)).flex().child(grow_input(self.preset_name_input.clone())))
             .child(
-                primary_button("preset-page-save", "Save current combo")
+                primary_button_icon("preset-page-save", icons::SAVE, "Save current combo", None)
                     .on_click(cx.listener(|this, _, _, cx| this.save_preset(cx))),
             );
 
         let body = if self.presets.is_empty() {
-            div()
-                .p_4()
-                .text_sm()
-                .text_color(theme::muted())
-                .child("No presets saved yet. Pick a car, track, weather, and mode on Drive, then save it here.")
+            panel()
+                .p_6()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .child(icons::icon(icons::DRIVE, 24.).text_color(theme::faint()))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .child("No presets saved yet"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::muted())
+                        .child("Pick a car, track, weather, and mode on Drive, then save it here for 1-click launching."),
+                )
                 .into_any_element()
         } else {
             let cards: Vec<_> = self
@@ -2665,15 +2860,16 @@ impl CmApp {
                                 .items_center()
                                 .gap_2()
                                 .child(
-                                    primary_button(("preset-load", i), "Load")
+                                    button_icon(("preset-load", i), icons::PLAY, "Load")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.apply_preset(&id_load, true, window, cx);
                                         })),
                                 )
                                 .child(
-                                    button(
+                                    danger_button(
                                         ("preset-del", i),
                                         if confirming { "Confirm" } else { "Delete" },
+                                        confirming,
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.delete_preset(&id_del, cx);
@@ -2692,15 +2888,29 @@ impl CmApp {
 
         div()
             .id("presets-page")
-            .flex()
-            .flex_col()
             .size_full()
-            .gap_3()
-            .p_4()
             .overflow_y_scroll()
-            .child(section_title("Quick Drive Presets"))
-            .child(save_row)
-            .child(body)
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(theme::CONTENT_MAX_W + 32.))
+                    .mx_auto()
+                    .px_4()
+                    .py_4()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(header)
+                    .child(save_card)
+                    .child(body),
+            )
+    }
+
+    fn switch_sub_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let pages = TABS[tab_of(self.page)].1;
+        if let Some(&target) = pages.get(index) {
+            self.goto_page(target, window, cx);
+        }
     }
 
     fn goto_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
@@ -2716,16 +2926,16 @@ impl CmApp {
             self.ensure_browser(window, cx);
         }
         if page == Page::Csp {
-            self.ensure_csp(cx);
+            self.ensure_csp(window, cx);
         }
         if let Some(source) = online_source(page) {
             self.ensure_online(source, window, cx);
         }
         if let Some(source) = replays_source(page) {
-            self.ensure_replays(source, cx);
+            self.ensure_replays(source, window, cx);
         }
         if page == Page::Setups {
-            self.ensure_setups(cx);
+            self.ensure_setups(window, cx);
         }
         if let Some(browser) = &self.browser {
             browser.update(cx, |browser, cx| browser.set_active(page == Page::Browser, cx));
@@ -3019,7 +3229,7 @@ impl CmApp {
             loop {
                 // Reopen periodically so a pad that connects, switches, or unplugs is picked up quickly.
                 let poll_interval = if nav.is_some() { 180 } else { 90 };
-                if ticks % poll_interval == 0 {
+                if ticks.is_multiple_of(poll_interval) {
                     nav = Nav::open().ok();
                     let detected = nav.as_ref().map(|n| {
                         if n.is_playstation() {
@@ -3067,82 +3277,128 @@ impl CmApp {
         }));
     }
 
-    /// One pill in the top tab bar or the sub-tab strip.
-    fn tab_button(&self, id: impl Into<gpui::ElementId>, label: &'static str, active: bool, page: Page, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    /// One tab item in the single-row 52 px top navigation bar.
+    fn tab_button(
+        &self,
+        index: usize,
+        label: &'static str,
+        active: bool,
+        page: Page,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
         div()
-            .id(id)
+            .id(("tab", index))
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .relative()
             .flex()
             .items_center()
-            .h(px(theme::MIN_TARGET_H))
-            .px_4()
-            .rounded(px(theme::RADIUS_SM))
+            .gap_1p5()
+            .h(px(theme::TOP_BAR_H))
+            .px_3()
             .text_sm()
             .cursor_pointer()
-            .when(active, |d| d.bg(theme::raised()).text_color(theme::text()).font_weight(FontWeight::BOLD))
-            .when(!active, |d| d.text_color(theme::muted()).hover(|s| s.bg(theme::surface()).text_color(theme::text())))
-            .on_click(cx.listener(move |this, _, window, cx| this.goto_page(page, window, cx)))
+            .when(active, |d| {
+                d.text_color(theme::text())
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(!active, |d| {
+                d.text_color(theme::muted())
+                    .hover(|s| s.text_color(theme::text()))
+            })
+            .child(icons::icon(tab_icon(index), 15.).text_color(if active {
+                theme::accent()
+            } else {
+                theme::muted()
+            }))
             .child(label)
+            .when(active, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_2()
+                        .right_2()
+                        .h(px(2.))
+                        .rounded_t(px(2.))
+                        .bg(theme::accent()),
+                )
+            })
+            .on_click(cx.listener(move |this, _, window, cx| this.goto_page(page, window, cx)))
     }
 
-    /// Brand, the seven tabs flanked by the L1/R1 glyphs, and a sub-tab strip when the tab has several pages.
+    /// Inline sub-page segmented pill control for the active top tab, rendered inside each page header.
+    fn sub_tabs_control(&self, cx: &mut Context<Self>) -> Div {
+        let pages = TABS[tab_of(self.page)].1;
+        if pages.len() <= 1 {
+            return div();
+        }
+        let items = pages
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                chip(("subtab", i), page_label(p), p == self.page)
+                    .on_click(cx.listener(move |this, _, window, cx| this.goto_page(p, window, cx)))
+            })
+            .collect();
+        sub_tabs(
+            items,
+            self.pad_label(NavAction::SubPrev),
+            self.pad_label(NavAction::SubNext),
+        )
+    }
+
+    /// Single-row 52 px top navigation bar (no second sub-tab strip).
     fn tab_bar(&self, cx: &mut Context<Self>) -> Div {
         let here = tab_of(self.page);
-        let dev = self.glyph_device();
-        let pad_on = self.connected_pad.is_some();
-        let glyph = |a: NavAction| {
-            if pad_on {
-                pad_badge(dev.label(a))
-            } else {
-                div().px_2().py_0p5().rounded(px(theme::RADIUS_SM)).border_1().border_color(theme::border()).text_xs().text_color(theme::muted()).child(dev.label(a))
-            }
-        };
-        let mut tabs = div().flex().items_center().gap_1();
+        let mut tabs = div().flex().items_center().gap_0p5();
         for (i, (label, pages)) in TABS.iter().enumerate() {
-            tabs = tabs.child(self.tab_button(("tab", i), label, i == here, pages[0], cx));
+            tabs = tabs.child(self.tab_button(i, label, i == here, pages[0], cx));
         }
-        let mut bar = div().flex().flex_col().flex_shrink_0().bg(theme::surface()).border_b_1().border_color(theme::border()).child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_4()
-                .h(px(56.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .mr_4()
-                        .child(img(self.app_icon.clone()).size(px(28.)).flex_shrink_0())
-                        .child(
-                            div()
-                                .text_lg()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme::accent())
-                                .child("Content Manager"),
-                        ),
-                )
-                .child(glyph(NavAction::TabPrev))
-                .child(tabs)
-                .child(glyph(NavAction::TabNext))
-                .children(self.update_pill(cx)),
-        );
-        let pages = TABS[here].1;
-        if pages.len() > 1 {
-            let mut subs = div().flex().items_center().gap_1().px_4().pb_2().child(div().mr_2().child(glyph(NavAction::SubPrev)));
-            for (i, page) in pages.iter().enumerate() {
-                subs = subs.child(self.tab_button(("subtab", i), page_label(*page), *page == self.page, *page, cx));
-            }
-            bar = bar.child(subs.child(div().ml_2().child(glyph(NavAction::SubNext))));
-        }
-        bar
+        div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .h(px(theme::TOP_BAR_H))
+            .px_4()
+            .gap_3()
+            .bg(theme::surface())
+            .border_b_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .mr_3()
+                    .flex_shrink_0()
+                    .child(img(self.app_icon.clone()).size(px(24.)).flex_shrink_0())
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::text())
+                            .child("Content Manager"),
+                    ),
+            )
+            .when_some(self.pad_label(NavAction::TabPrev), |d, lbl| {
+                d.child(pad_badge(lbl))
+            })
+            .child(tabs)
+            .when_some(self.pad_label(NavAction::TabNext), |d, lbl| {
+                d.child(pad_badge(lbl))
+            })
+            .children(self.update_pill(cx))
     }
 
-    /// Bottom bar: the buttons that work on this page, then the status line.
+    /// Unified 48 px bottom footer bar: navigation hints on the left, status + page CTAs on the right.
     fn footer_bar(&self, status: SharedString, status_err: bool, cx: &mut Context<Self>) -> Div {
         let dev = self.glyph_device();
         let h = |a: NavAction, text: &str| hint(dev.label(a), text);
-        let mut hints = vec![h(NavAction::TabPrev, "Prev tab"), h(NavAction::TabNext, "Next tab")];
+        let mut hints = vec![
+            h(NavAction::TabPrev, "Prev tab"),
+            h(NavAction::TabNext, "Next tab"),
+        ];
         match self.page {
             Page::Browser => {
                 hints.push(h(NavAction::SubPrev, "Prev page"));
@@ -3191,12 +3447,6 @@ impl CmApp {
                     hints.push(hint(&format!("{} ↔", dev.label(NavAction::Left)), "Layout"));
                 }
                 hints.push(h(NavAction::Confirm, "Change"));
-                if self.page == Page::Cars && self.selected_car().is_some_and(|c| c.skins.len() > 1) {
-                    hints.push(h(NavAction::Secondary, "Next skin"));
-                }
-                if self.page == Page::Tracks && self.sibling_layouts().len() > 1 {
-                    hints.push(h(NavAction::Secondary, "Next layout"));
-                }
                 hints.push(h(NavAction::Search, "Search"));
                 hints.push(h(NavAction::Menu, "Folder"));
                 hints.push(h(NavAction::Back, "Drive"));
@@ -3219,21 +3469,17 @@ impl CmApp {
                 hints.push(h(NavAction::SubPrev, "Prev page"));
                 hints.push(h(NavAction::SubNext, "Next page"));
                 hints.push(hint(&format!("{} ↕", dev.label(NavAction::Up)), "Move"));
-                hints.push(hint(&format!("{} ↔", dev.label(NavAction::Left)), "Filter"));
-                hints.push(h(NavAction::Confirm, "Enable / Disable"));
-                hints.push(h(NavAction::Secondary, "Next filter"));
+                hints.push(h(NavAction::Confirm, "Toggle"));
+                hints.push(h(NavAction::Secondary, "Filter"));
                 hints.push(h(NavAction::Search, "Refresh"));
-                hints.push(h(NavAction::Menu, "Folder"));
                 hints.push(h(NavAction::Back, "Back"));
             }
             Page::Csp => {
                 hints.push(h(NavAction::SubPrev, "Prev page"));
                 hints.push(h(NavAction::SubNext, "Next page"));
                 hints.push(h(NavAction::Up, "Move"));
-                hints.push(h(NavAction::Left, "Change"));
                 hints.push(h(NavAction::Confirm, "Open / Toggle"));
                 hints.push(h(NavAction::Secondary, "Revert"));
-                hints.push(h(NavAction::Search, "Reload"));
                 hints.push(h(NavAction::Primary, "Save"));
                 hints.push(h(NavAction::Back, "Back"));
             }
@@ -3284,46 +3530,227 @@ impl CmApp {
                 hints.push(h(NavAction::Back, "Back"));
             }
         }
-        let status_el = div()
-            .text_xs()
-            .text_color(if status_err { theme::error() } else { theme::muted() })
-            .child(status);
-        let go = matches!(self.page, Page::QuickDrive | Page::Cars | Page::Tracks).then(|| {
-            let label = if self.game_running { "Running…" } else { "Go!" };
-            primary_button_pad("go", label, self.pad_label(NavAction::Primary))
-                .when(self.game_running, |d| d.opacity(0.6))
-                .when(!self.game_running, |d| d.on_click(cx.listener(Self::go)))
-        });
-        // Join is pinned here like Go!; pressing it while blocked explains why on the page.
-        let join = self.online.as_ref().filter(|_| online_source(self.page).is_some()).and_then(|online| {
-            let (label, enabled) = online.read(cx).primary(cx)?;
-            let online = online.clone();
-            Some(
-                primary_button_pad("online-join", label, self.pad_label(NavAction::Primary))
-                    .when(!enabled, |d| d.opacity(0.6))
-                    .on_click(move |_, _, cx| online.update(cx, |v, cx| v.join(cx))),
-            )
+
+        // Resolve page-specific status override and actions so every screen shares one 48 px footer.
+        let mut display_status = status;
+        let mut display_err = status_err;
+        let mut actions: Vec<gpui::AnyElement> = Vec::new();
+
+        match self.page {
+            Page::QuickDrive | Page::Cars | Page::Tracks => {
+                if self.game_running {
+                    actions.push(primary_button_disabled("go", "Running…").into_any_element());
+                } else {
+                    actions.push(
+                        primary_button_icon(
+                            "go",
+                            icons::PLAY,
+                            "Go!",
+                            self.pad_label(NavAction::Primary),
+                        )
+                        .on_click(cx.listener(Self::go))
+                        .into_any_element(),
+                    );
+                }
+            }
+            Page::Online | Page::OnlineFavourites | Page::OnlineRecent => {
+                if let Some(online) = &self.online
+                    && let Some((label, enabled)) = online.read(cx).primary(cx)
+                {
+                    let online = online.clone();
+                    let btn = if enabled {
+                        primary_button_icon(
+                            "online-join",
+                            icons::PLAY,
+                            label,
+                            self.pad_label(NavAction::Primary),
+                        )
+                        .on_click(move |_, _, cx| online.update(cx, |v, cx| v.join(cx)))
+                    } else {
+                        // Clicking while blocked explains why on the page.
+                        primary_button_disabled("online-join", label)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
+                            .on_click(move |_, _, cx| online.update(cx, |v, cx| v.join(cx)))
+                    };
+                    actions.push(btn.into_any_element());
+                }
+            }
+            Page::Career | Page::SpecialEvents => {
+                if let Some(events) = &self.events
+                    && let Some((label, enabled, ev_status)) = events.read(cx).primary()
+                {
+                    if let Some((msg, is_err)) = ev_status {
+                        display_status = msg;
+                        display_err = is_err;
+                    }
+                    let events = events.clone();
+                    let btn = if enabled {
+                        primary_button_icon(
+                            "event-start",
+                            icons::PLAY,
+                            label,
+                            self.pad_label(NavAction::Confirm),
+                        )
+                        .on_click(move |_, _, cx| events.update(cx, |v, cx| v.start(cx)))
+                    } else {
+                        primary_button_disabled("event-start", label)
+                    };
+                    actions.push(btn.into_any_element());
+                }
+            }
+            Page::Game => {
+                if let Some(c) = self.game_cfg.as_ref() {
+                    let dirty = c.dirty_files();
+                    if !display_err && display_status.is_empty() {
+                        display_status = if dirty.is_empty() {
+                            "All changes saved".into()
+                        } else {
+                            format!("Unsaved: {}", dirty.join(", ")).into()
+                        };
+                    }
+                    if !dirty.is_empty() {
+                        actions.push(
+                            button("game-revert", "Revert")
+                                .on_click(cx.listener(Self::revert_game))
+                                .into_any_element(),
+                        );
+                        actions.push(
+                            primary_button_icon(
+                                "game-save",
+                                icons::SAVE,
+                                "Save",
+                                self.pad_label(NavAction::Primary),
+                            )
+                            .on_click(cx.listener(Self::save_game))
+                            .into_any_element(),
+                        );
+                    } else {
+                        actions.push(
+                            primary_button_disabled("game-save", "Save").into_any_element(),
+                        );
+                    }
+                }
+            }
+            Page::Csp => {
+                if let Some(csp) = &self.csp_view
+                    && let Some((csp_status, csp_err, csp_dirty)) = csp.read(cx).footer_state()
+                {
+                    display_status = csp_status;
+                    display_err = csp_err;
+                    let csp_rev = csp.clone();
+                    let csp_save = csp.clone();
+                    if csp_dirty {
+                        actions.push(
+                            button_pad("csp-revert", "Revert", self.pad_label(NavAction::Secondary))
+                                .on_click(move |_, _, cx| csp_rev.update(cx, |v, cx| v.revert(cx)))
+                                .into_any_element(),
+                        );
+                        actions.push(
+                            primary_button_icon(
+                                "csp-save",
+                                icons::SAVE,
+                                "Save",
+                                self.pad_label(NavAction::Primary),
+                            )
+                            .on_click(move |_, _, cx| csp_save.update(cx, |v, cx| v.save(cx)))
+                            .into_any_element(),
+                        );
+                    } else {
+                        actions.push(
+                            primary_button_disabled("csp-save", "Save").into_any_element(),
+                        );
+                    }
+                }
+            }
+            Page::Settings => {
+                actions.push(
+                    primary_button_icon(
+                        "save-settings",
+                        icons::SAVE,
+                        "Save",
+                        self.pad_label(NavAction::Primary),
+                    )
+                    .on_click(cx.listener(Self::save_settings))
+                    .into_any_element(),
+                );
+            }
+            _ => {}
+        }
+
+        let status_el = (!display_status.is_empty()).then(|| {
+            div()
+                .max_w(px(280.))
+                .text_xs()
+                .truncate()
+                .text_color(if display_err {
+                    theme::error()
+                } else {
+                    theme::muted()
+                })
+                .child(display_status)
         });
         let primary = div()
             .flex()
             .items_center()
-            .gap_4()
-            .child(status_el)
-            .children(go)
-            .children(join)
+            .gap_3()
+            .children(status_el)
+            .children(actions)
             .into_any_element();
         hint_bar(hints, Some(primary))
     }
 
-    /// `−  value  +` control; the row it edits is the single source of truth for keyboard, pad and mouse.
+    /// `−  value  +` control inside a recessed pill; single source of truth for keyboard, pad and mouse.
     fn stepper(&self, id: &'static str, value: String, row: DriveRow, value_w: f32, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
             .items_center()
-            .gap_1()
-            .child(button((id, 0usize), "−").on_click(cx.listener(move |this, _, _, cx| this.drive_adjust(row, -1, cx))))
-            .child(div().w(px(value_w)).text_center().text_sm().child(value))
-            .child(button((id, 1usize), "+").on_click(cx.listener(move |this, _, _, cx| this.drive_adjust(row, 1, cx))))
+            .p(px(2.))
+            .rounded(px(theme::RADIUS_SM))
+            .bg(theme::input_bg())
+            .border_1()
+            .border_color(theme::border_strong())
+            .child(
+                div()
+                    .id((id, 0usize))
+                    .role(gpui::Role::Button)
+                    .aria_label("Decrease")
+                    .size(px(30.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::raised()))
+                    .child(icons::icon(icons::MINUS, 13.).text_color(theme::text()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.drive_adjust(row, -1, cx))),
+            )
+            .child(div().w(px(1.)).h(px(16.)).bg(theme::divider()))
+            .child(
+                div()
+                    .w(px(value_w))
+                    .text_center()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text())
+                    .child(value),
+            )
+            .child(div().w(px(1.)).h(px(16.)).bg(theme::divider()))
+            .child(
+                div()
+                    .id((id, 1usize))
+                    .role(gpui::Role::Button)
+                    .aria_label("Increase")
+                    .size(px(30.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::raised()))
+                    .child(icons::icon(icons::PLUS, 13.).text_color(theme::text()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.drive_adjust(row, 1, cx))),
+            )
     }
 
     fn open_weather_menu(&mut self) {
@@ -3929,16 +4356,36 @@ impl CmApp {
         window.focus(&self.root_focus, cx);
     }
 
-    /// A labelled, focusable Drive row; the ring only shows for keyboard/pad.
-    fn drive_row(&self, i: usize, label: &'static str, control: impl IntoElement, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        self.drive_row_el(i, div().text_sm().text_color(theme::muted()).child(label), control, cx)
+    /// A labelled, focusable Drive row inside a `group_card()`; the focus ring only shows for keyboard/pad.
+    fn drive_row(
+        &self,
+        i: usize,
+        label: &'static str,
+        control: impl IntoElement,
+        divided: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        self.drive_row_el(
+            i,
+            div().text_sm().text_color(theme::muted()).child(label),
+            control,
+            divided,
+            cx,
+        )
     }
 
     fn drive_row_focused(&self, i: usize) -> bool {
         self.input_device.shows_focus() && self.picker.is_none() && self.weather_menu.is_none() && self.drive_focus == i
     }
 
-    fn drive_row_el(&self, i: usize, label: impl IntoElement, control: impl IntoElement, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn drive_row_el(
+        &self,
+        i: usize,
+        label: impl IntoElement,
+        control: impl IntoElement,
+        divided: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
         let focused = self.drive_row_focused(i);
         focus_ring(
             div()
@@ -3947,10 +4394,13 @@ impl CmApp {
                 .items_center()
                 .justify_between()
                 .gap_3()
-                .min_h(px(theme::MIN_TARGET_H))
-                .px_3()
+                .min_h(px(46.))
+                .px_3p5()
+                .py_1p5()
                 .rounded(px(theme::RADIUS_SM))
-                .bg(theme::raised()),
+                .when(divided && !focused, |d| {
+                    d.border_b_1().border_color(theme::divider())
+                }),
             focused,
         )
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -3962,7 +4412,7 @@ impl CmApp {
     }
 
     /// Time of day: label + current time on top, a full-width slider rail with hour ticks below.
-    fn time_row(&self, i: usize, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn time_row(&self, i: usize, divided: bool, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let span = (race::TIME_MAX - race::TIME_MIN) as f32;
         let f = ((self.time_seconds.saturating_sub(race::TIME_MIN)) as f32 / span).clamp(0., 1.);
         let hour = self.time_seconds / 3600;
@@ -3973,29 +4423,29 @@ impl CmApp {
             _ => "Evening",
         };
         let rail_bounds = self.time_rail.clone();
-        // THUMB is 18px; the rail is inset by half of it so the thumb never overhangs at 08:00 / 18:00.
-        let thumb = 18.;
+        // THUMB is 16px; the rail is inset by half of it so the thumb never overhangs at 08:00 / 18:00.
+        let thumb = 16.;
         let rail = div()
             .relative()
             .size_full()
             .child(canvas(move |b, _, _| rail_bounds.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
-            .child(div().absolute().left_0().right_0().top(px(11.)).h(px(6.)).rounded_full().bg(theme::overlay()))
-            .child(div().absolute().left_0().top(px(11.)).h(px(6.)).w(relative(f)).rounded_full().bg(theme::accent()))
+            .child(div().absolute().left_0().right_0().top(px(11.)).h(px(5.)).rounded_full().bg(theme::overlay()))
+            .child(div().absolute().left_0().top(px(11.)).h(px(5.)).w(relative(f)).rounded_full().bg(theme::accent()))
             .child(
                 div()
                     .absolute()
-                    .top(px(5.))
+                    .top(px(5.5))
                     .left(relative(f))
                     .ml(px(-thumb / 2.))
                     .size(px(thumb))
                     .rounded_full()
                     .bg(theme::text())
-                    .border_3()
+                    .border_2()
                     .border_color(theme::accent()),
             );
         let slider = div()
             .id("time-slider")
-            .h(px(28.))
+            .h(px(26.))
             .px(px(thumb / 2.))
             .cursor_pointer()
             .on_mouse_down(
@@ -4009,19 +4459,28 @@ impl CmApp {
             )
             .child(rail);
         let ticks = div().flex().justify_between().children(
-            TIME_TICKS.iter().map(|t| div().w(px(thumb)).text_center().text_xs().text_color(theme::faint()).child(*t)),
+            TIME_TICKS.iter().map(|t| {
+                div()
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .text_color(theme::faint())
+                    .child(*t)
+            }),
         );
+        let focused = self.drive_row_focused(i);
         focus_ring(
             div()
                 .id(("drow", i))
                 .flex()
                 .flex_col()
                 .gap_1()
-                .px_3()
+                .px_3p5()
                 .py_2()
                 .rounded(px(theme::RADIUS_SM))
-                .bg(theme::raised()),
-            self.drive_row_focused(i),
+                .when(divided && !focused, |d| {
+                    d.border_b_1().border_color(theme::divider())
+                }),
+            focused,
         )
         .on_click(cx.listener(move |this, _, _, cx| {
             this.drive_focus = i;
@@ -4038,8 +4497,14 @@ impl CmApp {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().text_xs().text_color(theme::muted()).child(phase))
-                        .child(div().text_base().font_weight(FontWeight::BOLD).child(fmt_time(self.time_seconds))),
+                        .child(div().text_xs().text_color(theme::faint()).child(phase))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::text())
+                                .child(fmt_time(self.time_seconds)),
+                        ),
                 ),
         )
         .child(slider)
@@ -4059,10 +4524,12 @@ impl CmApp {
         let anchor = self.weather_anchor.clone();
         div()
             .relative()
-            .w(px(220.))
+            .w(px(210.))
             .child(
                 div()
                     .id("weather-open")
+                    .role(gpui::Role::Button)
+                    .aria_label("Weather")
                     .flex()
                     .items_center()
                     .justify_between()
@@ -4071,11 +4538,11 @@ impl CmApp {
                     .px_3()
                     .rounded(px(theme::RADIUS_SM))
                     .border_1()
-                    .border_color(if open { theme::accent() } else { theme::border() })
-                    .bg(theme::panel())
+                    .border_color(if open { theme::accent() } else { theme::border_strong() })
+                    .bg(theme::input_bg())
                     .text_sm()
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme::panel_hover()))
+                    .hover(|s| s.bg(theme::raised()))
                     .when_some(
                         (self.drive_rows().get(self.drive_focus) == Some(&DriveRow::Weather))
                             .then(|| self.pad_label(NavAction::Confirm))
@@ -4083,7 +4550,13 @@ impl CmApp {
                         |d, lbl| d.child(pad_badge(lbl)),
                     )
                     .child(div().flex_1().min_w_0().truncate().child(name))
-                    .child(div().text_xs().text_color(theme::muted()).child(if open { "▴" } else { "▾" }))
+                    .child(
+                        icons::icon(
+                            if open { icons::CHEVRON_UP } else { icons::CHEVRON_DOWN },
+                            13.,
+                        )
+                        .text_color(theme::muted()),
+                    )
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.weather_menu.is_some() {
                             this.weather_menu = None;
@@ -4103,13 +4576,13 @@ impl CmApp {
         let focus = self.weather_menu?;
         let anchor = self.weather_anchor.get();
         let vp_h = f32::from(window.viewport_size().height);
-        let footer = 56.;
+        let footer = theme::FOOTER_H + 1.;
         let gap = 4.;
         let full_h = self.content.weather.len() as f32 * WEATHER_ROW_H + 2. * WEATHER_MENU_PAD + 2.;
         let top = f32::from(anchor.origin.y);
         let bottom = f32::from(anchor.origin.y + anchor.size.height);
         let below = vp_h - footer - 8. - (bottom + gap);
-        let above = top - gap - 64.;
+        let above = top - gap - (theme::TOP_BAR_H + 8.);
         let (menu_top, menu_h) = if full_h <= below || below >= above {
             (bottom + gap, full_h.min(below))
         } else {
@@ -4140,10 +4613,10 @@ impl CmApp {
                 .rounded(px(theme::RADIUS_SM))
                 .text_sm()
                 .cursor_pointer()
-                .when(active, |d| d.bg(theme::overlay()).font_weight(FontWeight::SEMIBOLD).text_color(theme::text()))
+                .when(active, |d| d.bg(theme::active_pill()).font_weight(FontWeight::SEMIBOLD).text_color(theme::text()))
                 .when(!active, |d| d.text_color(theme::muted()).hover(|s| s.bg(theme::raised()).text_color(theme::text())))
                 .child(div().flex_1().min_w_0().truncate().child(w.name.clone()))
-                .when(active, |d| d.child(div().text_xs().font_weight(FontWeight::BOLD).text_color(theme::accent()).child("✓")))
+                .when(active, |d| d.child(icons::icon(icons::CHECK, 13.).text_color(theme::accent())))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.weather_id = id.clone();
                     this.weather_menu = None;
@@ -4159,14 +4632,14 @@ impl CmApp {
             .w(px(w))
             .h(px(menu_h))
             .p(px(WEATHER_MENU_PAD))
-            .rounded(px(theme::RADIUS_SM))
+            .rounded(px(theme::RADIUS_MD))
             .bg(theme::surface())
             .border_1()
-            .border_color(theme::border())
+            .border_color(theme::border_strong())
             .shadow(vec![BoxShadow {
                 color: theme::shadow().into(),
-                offset: point(px(0.), px(6.)),
-                blur_radius: px(16.),
+                offset: point(px(0.), px(8.)),
+                blur_radius: px(20.),
                 spread_radius: px(0.),
                 inset: false,
             }])
@@ -4200,14 +4673,72 @@ impl CmApp {
         let rows = self.drive_rows();
         let at = self.drive_focus.min(rows.len() - 1);
 
+        let top_header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(self.sub_tabs_control(cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        button_icon(
+                            "qd-preset-save-toggle",
+                            if self.preset_save_open { icons::CLOSE } else { icons::BOOKMARK },
+                            if self.preset_save_open { "Cancel" } else { "Save preset" },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.preset_save_open = !this.preset_save_open;
+                            cx.notify();
+                        })),
+                    )
+                    .when(!self.presets.is_empty(), |d| {
+                        d.child(
+                            button("qd-preset-manage", format!("Presets ({})", self.presets.len()))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.goto_page(Page::Presets, window, cx);
+                                })),
+                        )
+                    }),
+            );
+
         let skin_label = skin
-            .map(|s| format!("{} · {}/{}", s.name, self.skin + 1, skin_count))
+            .map(|s| format!("{}  ·  {}/{}", s.name, self.skin + 1, skin_count))
             .unwrap_or_else(|| "No skins".into());
         let car_sub = car
-            .map(|c| [c.brand.clone(), c.class.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · "))
+            .map(|c| [c.brand.clone(), c.class.clone(), c.year.clone()].into_iter().flatten().filter(|s| !s.trim().is_empty()).collect::<Vec<_>>().join(" · "))
             .unwrap_or_default();
-        let car_card = focus_ring(
-            div().id("drive-car").flex().flex_col().gap_2().p_3().rounded(px(theme::RADIUS_MD)).bg(theme::surface()),
+        let car_stage = div()
+            .w_full()
+            .rounded(px(theme::RADIUS_SM))
+            .overflow_hidden()
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(theme::stage_top(), 0.),
+                linear_color_stop(theme::stage_bottom(), 1.),
+            ))
+            .border_1()
+            .border_color(theme::divider())
+            .child(picture(skin.and_then(|s| s.preview.clone()), car_h).w_full());
+        let car_card = focus_ring_card(
+            div()
+                .id("drive-car")
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .p_3p5()
+                .rounded(px(theme::RADIUS_MD))
+                .bg(theme::surface()),
             shows && at == 0,
         )
         .on_click(cx.listener(|this, _, _, cx| {
@@ -4218,12 +4749,21 @@ impl CmApp {
             div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap_3()
+                .when_some(car.and_then(|c| c.badge.clone()), |d, b| {
+                    d.child(car_badge(b, 36.))
+                })
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(div().text_xs().text_color(theme::faint()).child("CAR"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::faint())
+                                .child("CAR"),
+                        )
                         .child(
                             div()
                                 .text_xl()
@@ -4231,11 +4771,14 @@ impl CmApp {
                                 .truncate()
                                 .child(car.map(|c| c.name.clone()).unwrap_or_else(|| "No car".into())),
                         )
-                        .child(div().text_sm().text_color(theme::muted()).truncate().child(car_sub)),
+                        .when(!car_sub.is_empty(), |d| {
+                            d.child(div().text_xs().text_color(theme::muted()).truncate().child(car_sub))
+                        }),
                 )
                 .child(
-                    button_pad(
+                    button_icon_pad(
                         "car-change",
+                        icons::SWAP,
                         "Change car",
                         (at == 0).then(|| self.pad_label(NavAction::Confirm)).flatten(),
                     )
@@ -4246,17 +4789,37 @@ impl CmApp {
                     })),
                 ),
         )
-        .child(picture(skin.and_then(|s| s.preview.clone()), car_h).w_full())
+        .child(car_stage)
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(button("skin-prev", "◀").on_click(cx.listener(|this, _, _, cx| this.drive_adjust(DriveRow::Car, -1, cx))))
-                .child(div().flex_1().text_sm().text_color(theme::muted()).truncate().text_center().child(format!("Skin: {skin_label}")))
                 .child(
-                    button_pad("skin-next", "▶", self.pad_label(NavAction::Secondary))
-                        .on_click(cx.listener(|this, _, _, cx| this.drive_adjust(DriveRow::Car, 1, cx))),
+                    icon_button("skin-prev", icons::CHEVRON_LEFT, "Previous skin")
+                        .on_click(cx.listener(|this, _, _, cx| this.drive_adjust(DriveRow::Car, -1, cx))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::muted())
+                        .truncate()
+                        .text_center()
+                        .child(skin_label),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when_some(self.pad_label(NavAction::Secondary), |d, lbl| d.child(pad_badge(lbl)))
+                        .child(
+                            icon_button("skin-next", icons::CHEVRON_RIGHT, "Next skin")
+                                .on_click(cx.listener(|this, _, _, cx| this.drive_adjust(DriveRow::Car, 1, cx))),
+                        ),
                 ),
         );
 
@@ -4267,13 +4830,20 @@ impl CmApp {
             .map(|t| {
                 format!(
                     "{} · {} pit boxes",
-                    t.layout.length.clone().map(|l| format!("{l} m")).unwrap_or_else(|| "length ?".into()),
+                    t.layout.length.as_deref().map(format_track_length).filter(|s| !s.is_empty()).unwrap_or_else(|| "length ?".into()),
                     t.layout.pitboxes.map(|p| p.to_string()).unwrap_or_else(|| "?".into())
                 )
             })
             .unwrap_or_default();
-        let track_card = focus_ring(
-            div().id("drive-track").flex().items_center().gap_3().p_3().rounded(px(theme::RADIUS_MD)).bg(theme::surface()),
+        let track_card = focus_ring_card(
+            div()
+                .id("drive-track")
+                .flex()
+                .items_center()
+                .gap_3p5()
+                .p_3()
+                .rounded(px(theme::RADIUS_MD))
+                .bg(theme::surface()),
             shows && at == 1,
         )
         .on_click(cx.listener(|this, _, _, cx| {
@@ -4287,17 +4857,25 @@ impl CmApp {
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .gap_1()
-                .child(div().text_xs().text_color(theme::faint()).child("TRACK"))
+                .gap_0p5()
                 .child(
                     div()
-                        .text_lg()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::faint())
+                        .child("TRACK"),
+                )
+                .child(
+                    div()
+                        .text_base()
                         .font_weight(FontWeight::BOLD)
                         .truncate()
                         .child(track.map(|t| t.layout.name.clone()).unwrap_or_else(|| "No track".into())),
                 )
-                .child(div().text_sm().text_color(theme::muted()).truncate().child(track_place))
-                .child(div().text_sm().text_color(theme::muted()).child(track_size)),
+                .when(!track_place.is_empty(), |d| {
+                    d.child(div().text_xs().text_color(theme::muted()).truncate().child(track_place))
+                })
+                .child(div().text_xs().text_color(theme::faint()).truncate().child(track_size)),
         )
         .child(track_map(
             track.and_then(|t| t.layout.racing_line.clone()),
@@ -4305,8 +4883,9 @@ impl CmApp {
             track_h,
         ))
         .child(
-            button_pad(
+            button_icon_pad(
                 "track-change",
+                icons::SWAP,
                 "Change",
                 (at == 1).then(|| self.pad_label(NavAction::Confirm)).flatten(),
             )
@@ -4317,12 +4896,18 @@ impl CmApp {
             })),
         );
 
-        let mut session = div().flex().flex_col().gap_2().child(section_title("Session"));
+        let weather_ix = rows.iter().position(|r| *r == DriveRow::Weather).unwrap_or(rows.len());
+        let mut session_card = group_card().child(group_header("Session", None));
+        let mut cond_card = group_card().child(group_header("Conditions", None));
+
         for (i, row) in rows.iter().enumerate().skip(2) {
             let row = *row;
-            if row == DriveRow::Weather {
-                session = session.child(div().mt_2().child(section_title("Conditions")));
-            }
+            let in_cond = i >= weather_ix;
+            let divided = if in_cond {
+                i + 1 < rows.len()
+            } else {
+                i + 1 < weather_ix
+            };
             let el = match row {
                 DriveRow::Mode => self.drive_row(
                     i,
@@ -4336,21 +4921,22 @@ impl CmApp {
                             this.mode = ModeKind::Hotlap;
                             cx.notify();
                         })),
-                        chip("mode-race", "Quick race", self.mode == ModeKind::Race).on_click(cx.listener(|this, _, _, cx| {
+                        chip("mode-race", "Race", self.mode == ModeKind::Race).on_click(cx.listener(|this, _, _, cx| {
                             this.mode = ModeKind::Race;
                             cx.notify();
                         })),
                     ]),
+                    divided,
                     cx,
                 ),
                 DriveRow::Minutes => {
                     let label = if self.practice_minutes == 0 { "Unlimited".to_string() } else { format!("{} min", self.practice_minutes) };
-                    self.drive_row(i, "Duration", self.stepper("minutes", label, row, 96., cx), cx)
+                    self.drive_row(i, "Duration", self.stepper("minutes", label, row, 88., cx), divided, cx)
                 }
-                DriveRow::Laps => self.drive_row(i, "Laps", self.stepper("laps", self.laps.to_string(), row, 96., cx), cx),
-                DriveRow::Opponents => self.drive_row(i, "Opponents", self.stepper("opponents", self.opponents.to_string(), row, 96., cx), cx),
-                DriveRow::Ai => self.drive_row(i, "AI strength", self.stepper("ai", format!("{}%", self.ai_level), row, 96., cx), cx),
-                DriveRow::Grid => self.drive_row(i, "Start position", self.stepper("grid", self.start_position.to_string(), row, 96., cx), cx),
+                DriveRow::Laps => self.drive_row(i, "Laps", self.stepper("laps", self.laps.to_string(), row, 88., cx), divided, cx),
+                DriveRow::Opponents => self.drive_row(i, "Opponents", self.stepper("opponents", self.opponents.to_string(), row, 88., cx), divided, cx),
+                DriveRow::Ai => self.drive_row(i, "AI strength", self.stepper("ai", format!("{}%", self.ai_level), row, 88., cx), divided, cx),
+                DriveRow::Grid => self.drive_row(i, "Start position", self.stepper("grid", self.start_position.to_string(), row, 88., cx), divided, cx),
                 DriveRow::Penalties => self.drive_row(
                     i,
                     "Penalties",
@@ -4364,9 +4950,10 @@ impl CmApp {
                             cx.notify();
                         })),
                     ]),
+                    divided,
                     cx,
                 ),
-                DriveRow::Time => self.time_row(i, cx),
+                DriveRow::Time => self.time_row(i, divided, cx),
                 DriveRow::Temp => {
                     let road = race::road_temperature(self.time_seconds as f64, self.ambient as f64, 1.0);
                     self.drive_row_el(
@@ -4376,126 +4963,108 @@ impl CmApp {
                             .flex_col()
                             .child(div().text_sm().text_color(theme::muted()).child("Air temperature"))
                             .child(div().text_xs().text_color(theme::faint()).child(format!("Road {road:.0}°C at {}", fmt_time(self.time_seconds)))),
-                        self.stepper("temp", format!("{}°C", self.ambient), row, 96., cx),
+                        self.stepper("temp", format!("{}°C", self.ambient), row, 88., cx),
+                        divided,
                         cx,
                     )
                 }
-                DriveRow::Weather => self.drive_row(i, "Weather", self.weather_button(cx), cx),
+                DriveRow::Weather => self.drive_row(i, "Weather", self.weather_button(cx), divided, cx),
                 DriveRow::Car | DriveRow::Track => continue,
             };
-            session = session.child(el);
+            if in_cond {
+                cond_card = cond_card.child(el);
+            } else {
+                session_card = session_card.child(el);
+            }
         }
+
+        let show_presets_strip = self.preset_save_open || !self.presets.is_empty();
 
         div()
             .flex()
+            .flex_col()
             .size_full()
-            .gap_4()
-            .p_4()
+            .gap_3()
+            .px_5()
+            .py_3p5()
+            .child(top_header)
             .child(
                 div()
-                    .id("drive-left")
                     .flex()
-                    .flex_col()
                     .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .gap_3()
-                    .overflow_y_scroll()
-                    .child(car_card)
-                    .child(track_card)
+                    .min_h_0()
+                    .gap_4()
                     .child(
-                        panel()
+                        div()
+                            .id("drive-left")
                             .flex()
                             .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(section_title("Presets"))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(
-                                                button("qd-preset-save-toggle", if self.preset_save_open { "Cancel" } else { "+ Save preset" })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.preset_save_open = !this.preset_save_open;
-                                                        cx.notify();
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .gap_3()
+                            .overflow_y_scroll()
+                            .child(car_card)
+                            .child(track_card)
+                            .when(show_presets_strip, |d| {
+                                d.child(
+                                    panel()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .when(self.preset_save_open, |d| {
+                                            d.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(grow_input(self.preset_name_input.clone()))
+                                                    .child(
+                                                        primary_button_icon("qd-preset-save-confirm", icons::SAVE, "Save", None)
+                                                            .on_click(cx.listener(|this, _, _, cx| this.save_preset(cx))),
+                                                    ),
+                                            )
+                                        })
+                                        .when(!self.presets.is_empty(), |d| {
+                                            d.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .flex_wrap()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(theme::faint())
+                                                            .mr_1()
+                                                            .child("PRESETS"),
+                                                    )
+                                                    .children(self.presets.iter().take(6).enumerate().map(|(i, p)| {
+                                                        let id = p.id.clone();
+                                                        chip(("qd-preset", i), p.name.clone(), false)
+                                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                                this.apply_preset(&id, false, window, cx);
+                                                            }))
                                                     })),
                                             )
-                                            .when(!self.presets.is_empty(), |d| {
-                                                d.child(
-                                                    button("qd-preset-manage", "Manage")
-                                                        .on_click(cx.listener(|this, _, window, cx| {
-                                                            this.goto_page(Page::Presets, window, cx);
-                                                        })),
-                                                )
-                                            }),
-                                    ),
-                            )
-                            .when(self.preset_save_open, |d| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .px_2()
-                                                .py_1()
-                                                .rounded(px(theme::RADIUS_SM))
-                                                .bg(theme::raised())
-                                                .border_1()
-                                                .border_color(theme::border())
-                                                .child(self.preset_name_input.clone()),
-                                        )
-                                        .child(
-                                            primary_button("qd-preset-save-confirm", "Save")
-                                                .on_click(cx.listener(|this, _, _, cx| this.save_preset(cx))),
-                                        ),
-                                )
-                            })
-                            .when(self.presets.is_empty() && !self.preset_save_open, |d| {
-                                d.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::faint())
-                                        .child("Save your current car, track, weather, time, and opponents as a 1-click preset."),
-                                )
-                            })
-                            .when(!self.presets.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap_1p5()
-                                        .children(self.presets.iter().take(6).enumerate().map(|(i, p)| {
-                                            let id = p.id.clone();
-                                            chip(("qd-preset", i), p.name.clone(), false)
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.apply_preset(&id, false, window, cx);
-                                                }))
-                                        })),
+                                        }),
                                 )
                             }),
+                    )
+                    .child(
+                        div()
+                            .id("drive-right")
+                            .flex()
+                            .flex_col()
+                            .w(px(DRIVE_SESSION_W))
+                            .flex_shrink_0()
+                            .h_full()
+                            .gap_3()
+                            .overflow_y_scroll()
+                            .child(session_card)
+                            .child(cond_card),
                     ),
-            )
-            .child(
-                div()
-                    .id("drive-right")
-                    .flex()
-                    .flex_col()
-                    .w(px(DRIVE_SESSION_W))
-                    .flex_shrink_0()
-                    .h_full()
-                    .overflow_y_scroll()
-                    .child(session),
             )
     }
 
@@ -4574,9 +5143,17 @@ impl CmApp {
                 .gap_2()
                 .p_2()
                 .rounded(px(theme::RADIUS_MD))
+                .border_1()
                 .cursor_pointer()
-                .when(current, |d| d.bg(theme::overlay()))
-                .when(!current, |d| d.bg(theme::surface()).hover(|s| s.bg(theme::raised()))),
+                .when(current, |d| {
+                    d.bg(theme::active_pill())
+                        .border_color(theme::accent_border())
+                })
+                .when(!current, |d| {
+                    d.bg(theme::surface())
+                        .border_color(theme::border())
+                        .hover(|s| s.bg(theme::raised()).border_color(theme::border_strong()))
+                }),
             focused,
         )
         .on_click(cx.listener(move |this, _, _, cx| this.pick(kind, ix, cx)))
@@ -4959,7 +5536,7 @@ impl CmApp {
                     .text_sm()
                     .cursor_pointer()
                     .when(active, |d| {
-                        d.bg(theme::overlay())
+                        d.bg(theme::active_pill())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
                     })
@@ -4969,13 +5546,7 @@ impl CmApp {
                     })
                     .child(opt.label())
                     .when(active, |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme::accent())
-                                .child("✓"),
-                        )
+                        d.child(icons::icon(icons::CHECK, 13.).text_color(theme::accent()))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.set_car_sort(opt, cx)));
                 list = list.child(focus_ring(row, shows && self.sort_menu_focus == i));
@@ -4994,7 +5565,7 @@ impl CmApp {
                     .text_sm()
                     .cursor_pointer()
                     .when(active, |d| {
-                        d.bg(theme::overlay())
+                        d.bg(theme::active_pill())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
                     })
@@ -5004,42 +5575,50 @@ impl CmApp {
                     })
                     .child(opt.label())
                     .when(active, |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme::accent())
-                                .child("✓"),
-                        )
+                        d.child(icons::icon(icons::CHECK, 13.).text_color(theme::accent()))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.set_track_sort(opt, cx)));
                 list = list.child(focus_ring(row, shows && self.sort_menu_focus == i));
             }
         }
 
-        let dir_btn = |id: &'static str, label: &'static str, active: bool, target_desc: bool, focus_ix: usize| {
+        let dir_btn = |id: &'static str,
+                       icon_data: &'static [u8],
+                       label: &'static str,
+                       active: bool,
+                       target_desc: bool,
+                       focus_ix: usize| {
             let btn = div()
                 .id(id)
                 .flex_1()
                 .flex()
                 .items_center()
                 .justify_center()
+                .gap_1()
                 .py_1()
                 .px_2()
                 .rounded(px(theme::RADIUS_SM))
+                .border_1()
                 .text_xs()
                 .whitespace_nowrap()
                 .cursor_pointer()
                 .when(active, |d| {
-                    d.bg(theme::accent())
-                        .text_color(theme::on_accent())
-                        .font_weight(FontWeight::BOLD)
+                    d.bg(theme::active_pill())
+                        .border_color(theme::active_pill_border())
+                        .text_color(theme::text())
+                        .font_weight(FontWeight::SEMIBOLD)
                 })
                 .when(!active, |d| {
                     d.bg(theme::raised())
+                        .border_color(transparent_black())
                         .text_color(theme::muted())
                         .hover(|s| s.bg(theme::overlay()).text_color(theme::text()))
                 })
+                .child(icons::icon(icon_data, 12.).text_color(if active {
+                    theme::text()
+                } else {
+                    theme::muted()
+                }))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_picker_sort_desc(target_desc, cx)));
             focus_ring(btn, shows && self.sort_menu_focus == focus_ix)
@@ -5074,8 +5653,8 @@ impl CmApp {
                 div()
                     .flex()
                     .gap_1()
-                    .child(dir_btn("sort-dir-asc", "↑ Ascending", !desc, false, asc_ix))
-                    .child(dir_btn("sort-dir-desc", "↓ Descending", desc, true, desc_ix)),
+                    .child(dir_btn("sort-dir-asc", icons::CHEVRON_UP, "Ascending", !desc, false, asc_ix))
+                    .child(dir_btn("sort-dir-desc", icons::CHEVRON_DOWN, "Descending", desc, true, desc_ix)),
             )
             .into_any_element()
     }
@@ -5102,7 +5681,7 @@ impl CmApp {
                 .text_sm()
                 .cursor_pointer()
                 .when(selected, |d| {
-                    d.bg(theme::overlay())
+                    d.bg(theme::active_pill())
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::text())
                 })
@@ -5112,13 +5691,7 @@ impl CmApp {
                 })
                 .child(label)
                 .when(selected, |d| {
-                    d.child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::accent())
-                            .child("✓"),
-                    )
+                    d.child(icons::icon(icons::CHECK, 13.).text_color(theme::accent()))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| this.set_picker_view(target, cx)));
             focus_ring(row, shows && self.view_menu_focus == focus_ix)
@@ -5135,16 +5708,19 @@ impl CmApp {
                 .py_1()
                 .px_2()
                 .rounded(px(theme::RADIUS_SM))
+                .border_1()
                 .text_xs()
                 .whitespace_nowrap()
                 .cursor_pointer()
                 .when(is_active, |d| {
-                    d.bg(theme::accent())
-                        .text_color(theme::on_accent())
-                        .font_weight(FontWeight::BOLD)
+                    d.bg(theme::active_pill())
+                        .border_color(theme::active_pill_border())
+                        .text_color(theme::text())
+                        .font_weight(FontWeight::SEMIBOLD)
                 })
                 .when(!is_active, |d| {
                     d.bg(theme::raised())
+                        .border_color(transparent_black())
                         .text_color(theme::muted())
                         .hover(|s| s.bg(theme::overlay()).text_color(theme::text()))
                 })
@@ -5328,9 +5904,10 @@ impl CmApp {
                             .child(
                                 button_pad(
                                     "pick-view",
-                                    format!("View: {} ▾", active_view.label()),
+                                    format!("View: {}", active_view.label()),
                                     self.pad_label(NavAction::Search),
                                 )
+                                .child(icons::icon(icons::CHEVRON_DOWN, 12.).text_color(theme::muted()))
                                 .when(self.view_menu_open, |d| d.border_color(theme::accent()))
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_view_menu(cx))),
                             )
@@ -5344,8 +5921,15 @@ impl CmApp {
                             .child(
                                 button_pad(
                                     "pick-sort",
-                                    format!("Sort: {sort_label} {}", if desc { "↓" } else { "↑" }),
+                                    format!("Sort: {sort_label}"),
                                     self.pad_label(NavAction::Secondary),
+                                )
+                                .child(
+                                    icons::icon(
+                                        if desc { icons::CHEVRON_DOWN } else { icons::CHEVRON_UP },
+                                        12.,
+                                    )
+                                    .text_color(theme::muted()),
                                 )
                                 .when(self.sort_menu_open, |d| d.border_color(theme::accent()))
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_sort_menu(cx))),
@@ -5358,14 +5942,15 @@ impl CmApp {
                         d.child(
                             button_pad(
                                 "pick-brand",
-                                format!("Brand: {} ▾", self.car_brand.as_deref().unwrap_or("All")),
+                                format!("Brand: {}", self.car_brand.as_deref().unwrap_or("All")),
                                 self.pad_label(NavAction::SubPrev),
                             )
+                            .child(icons::icon(icons::CHEVRON_DOWN, 12.).text_color(theme::muted()))
                             .on_click(cx.listener(|this, _, window, cx| this.open_brand_menu(window, cx))),
                         )
                     })
                     .child(
-                        button_pad("pick-close", "Close", self.pad_label(NavAction::Back))
+                        button_icon_pad("pick-close", icons::CLOSE, "Close", self.pad_label(NavAction::Back))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.sort_menu_open = false;
                                 this.view_menu_open = false;
@@ -5411,9 +5996,7 @@ impl CmApp {
             .bg(theme::surface())
             .border_1()
             .border_color(theme::border())
-            .when_some(badge, |d, b| {
-                d.child(img(b).size(px(40.)).flex_shrink_0().object_fit(ObjectFit::Contain))
-            })
+            .when_some(badge, |d, b| d.child(car_badge(b, 40.)))
             .child(
                 div()
                     .flex()
@@ -5465,6 +6048,7 @@ impl CmApp {
             .flex_col()
             .gap_3()
             .p_3()
+            .pb_5()
             .rounded(px(theme::RADIUS_MD))
             .bg(theme::surface())
             .border_1()
@@ -5510,7 +6094,7 @@ impl CmApp {
             .border_color(if selected { theme::accent() } else { theme::border() })
             .when(selected, |d| d.bg(theme::overlay()))
             .cursor_pointer()
-            .hover(|d| d.bg(theme::panel_hover()))
+            .hover(|d| d.bg(theme::raised()))
             .child(picture(image, STRIP_THUMB_W * 9. / 16.).w_full())
             .child(
                 div()
@@ -5533,20 +6117,55 @@ impl CmApp {
 
     fn cars_page(&self, geo: DetailGeometry, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(car) = self.selected_car() else {
-            return div().p_4().text_color(theme::muted()).child("No car selected").into_any_element();
+            return div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .child(self.sub_tabs_control(cx))
+                .child(div().text_color(theme::muted()).child("No car selected"))
+                .into_any_element();
         };
         let dir = car.dir.clone();
         let actions = div()
-            .child(button_pad("garage-change", "Change car", self.pad_label(NavAction::Confirm)).on_click(cx.listener(|this, _, window, cx| {
-                this.open_picker(PickerKind::Car, window);
-                cx.notify();
-            })))
-            .child(button_pad("open-folder", "Open folder", self.pad_label(NavAction::Search)).on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&dir))))
+            .child(self.sub_tabs_control(cx))
+            .child(div().w(px(1.)).h(px(20.)).mx_1().bg(theme::divider()))
+            .child(
+                button_icon_pad(
+                    "garage-change",
+                    icons::SWAP,
+                    "Change car",
+                    self.pad_label(NavAction::Confirm),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_picker(PickerKind::Car, window);
+                    cx.notify();
+                })),
+            )
+            .child(
+                button_icon_pad(
+                    "open-folder",
+                    icons::FOLDER,
+                    "Folder",
+                    self.pad_label(NavAction::Search),
+                )
+                .on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&dir))),
+            )
             .when(car.has_data_acd && !car.has_data_dir, |d| {
                 d.child(button("unpack", "Unpack data.acd").on_click(cx.listener(Self::unpack_acd)))
             })
-            .when(car.has_data_dir, |d| d.child(button("pack", "Pack data.acd").on_click(cx.listener(Self::pack_acd))))
-            .child(button_pad("drive-car", "Drive", self.pad_label(NavAction::Back)).on_click(cx.listener(Self::open_quick_drive)));
+            .when(car.has_data_dir, |d| {
+                d.child(button("pack", "Pack data.acd").on_click(cx.listener(Self::pack_acd)))
+            })
+            .child(
+                button_icon_pad(
+                    "drive-car",
+                    icons::DRIVE,
+                    "Drive",
+                    self.pad_label(NavAction::Back),
+                )
+                .on_click(cx.listener(Self::open_quick_drive)),
+            );
         let sub = [car.brand.clone(), car.class.clone(), car.year.clone()]
             .into_iter()
             .flatten()
@@ -5578,7 +6197,19 @@ impl CmApp {
                 }));
             (title, h_scroller("skin-strip-edge", &self.skin_strip, theme::surface(), items))
         });
-        let media = Self::detail_media(geo, picture(preview, geo.preview_h), strip);
+        let hero = div()
+            .w_full()
+            .rounded(px(theme::RADIUS_SM))
+            .overflow_hidden()
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(theme::stage_top(), 0.),
+                linear_color_stop(theme::stage_bottom(), 1.),
+            ))
+            .border_1()
+            .border_color(theme::divider())
+            .child(picture(preview, geo.preview_h).w_full());
+        let media = Self::detail_media(geo, hero, strip);
 
         let mut side = Self::detail_side("car-side", geo);
         if !car.specs.is_empty() {
@@ -5588,7 +6219,7 @@ impl CmApp {
                 ),
             );
         }
-        let mut info = div().flex().flex_col().gap_1();
+        let mut info = div().flex().flex_col();
         for (k, v) in [("Brand", &car.brand), ("Class", &car.class), ("Year", &car.year), ("Country", &car.country), ("Author", &car.author)] {
             if let Some(v) = v.as_ref().filter(|v| !v.trim().is_empty()) {
                 info = info.child(field(k, v.clone()));
@@ -5611,7 +6242,16 @@ impl CmApp {
                 d.child(section_title("About")).child(div().text_sm().text_color(theme::muted()).child(desc))
             })
             .when_some(car.ui_error.clone(), |d, err| {
-                d.child(div().text_sm().text_color(theme::error()).child(format!("⚠ ui_car.json: {err}")))
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_sm()
+                        .text_color(theme::error())
+                        .child(icons::icon(icons::ALERT, 14.).text_color(theme::error()))
+                        .child(format!("ui_car.json: {err}")),
+                )
             });
 
         div()
@@ -5635,14 +6275,38 @@ impl CmApp {
         let l = &t.layout;
         let dir = self.ac_root.as_ref().map(|r| r.join("content").join("tracks").join(&t.track_id));
         let actions = div()
-            .child(button_pad("tracks-change", "Change track", self.pad_label(NavAction::Confirm)).on_click(cx.listener(|this, _, window, cx| {
-                this.open_picker(PickerKind::Track, window);
-                cx.notify();
-            })))
+            .child(
+                button_icon_pad(
+                    "tracks-change",
+                    icons::SWAP,
+                    "Change track",
+                    self.pad_label(NavAction::Confirm),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_picker(PickerKind::Track, window);
+                    cx.notify();
+                })),
+            )
             .when_some(dir, |d, dir| {
-                d.child(button_pad("track-folder", "Open folder", self.pad_label(NavAction::Search)).on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&dir))))
+                d.child(
+                    button_icon_pad(
+                        "track-folder",
+                        icons::FOLDER,
+                        "Folder",
+                        self.pad_label(NavAction::Search),
+                    )
+                    .on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&dir))),
+                )
             })
-            .child(button_pad("drive-track", "Drive", self.pad_label(NavAction::Back)).on_click(cx.listener(Self::open_quick_drive)));
+            .child(
+                button_icon_pad(
+                    "drive-track",
+                    icons::DRIVE,
+                    "Drive",
+                    self.pad_label(NavAction::Back),
+                )
+                .on_click(cx.listener(Self::open_quick_drive)),
+            );
         let place = [l.city.clone(), l.country.clone()]
             .into_iter()
             .flatten()
@@ -5680,17 +6344,23 @@ impl CmApp {
             .items_center()
             .justify_center()
             .rounded(px(theme::RADIUS_SM))
-            .bg(theme::bg())
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(theme::stage_top(), 0.),
+                linear_color_stop(theme::stage_bottom(), 1.),
+            ))
+            .border_1()
+            .border_color(theme::divider())
             .child(track_map(l.racing_line.clone(), l.outline.clone(), geo.preview_h - 24.));
         let media = Self::detail_media(geo, hero, strip);
         let photo_h = ((geo.side_w - CARD_CHROME) * 9. / 16.).min(TRACK_PHOTO_MAX_H);
 
         let mut tiles = div().grid().grid_cols(2).gap_2();
         if let Some(len) = l.length.as_deref().map(format_track_length).filter(|s| !s.is_empty()) {
-            tiles = tiles.child(stat_tile("Length".into(), len));
+            tiles = tiles.child(stat_tile("Length", len));
         }
         if let Some(p) = l.pitboxes {
-            tiles = tiles.child(stat_tile("Pit boxes".into(), p.to_string()));
+            tiles = tiles.child(stat_tile("Pit boxes", p.to_string()));
         }
         let mut info = div().flex().flex_col().gap_1();
         for (k, v) in [("Country", &l.country), ("City", &l.city)] {
@@ -5722,75 +6392,157 @@ impl CmApp {
         let dest = self
             .ac_root
             .as_ref()
-            .map(|r| format!("Installs into {}", r.join("content").display()))
+            .map(|r| format!("Installs into {}", shorten_path(&r.join("content"))))
             .unwrap_or_else(|| "Set the Assetto Corsa folder in Settings first.".into());
-        let mut page = div()
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(div().text_xl().font_weight(FontWeight::BOLD).child("Mods"))
+                            .child(self.sub_tabs_control(cx)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::muted())
+                            .child("Install local car and track archives"),
+                    ),
+            );
+
+        let can_pick = !self.busy && self.ac_root.is_some();
+        let pick_card = panel()
+            .p_5()
             .flex()
             .flex_col()
             .gap_3()
-            .p_4()
-            .w_full()
-            .max_w(px(INSTALL_MAX_W))
-            .child(div().text_xl().font_weight(FontWeight::BOLD).child("Install mods"))
-            .child(div().w(px(text_w)).text_sm().text_color(theme::muted()).child(
-                "Pick a .zip, .7z or .rar with cars or tracks. Folders are found by ui_car.json, data.acd or ui_track.json, \
-                 wherever they sit in the archive.",
-            ))
-            .child(div().w(px(text_w)).text_sm().text_color(theme::muted()).child(dest))
             .child(
-                div().flex().child(
-                    primary_button("choose-zip", "Choose archive…")
-                        .when(self.busy || self.ac_root.is_none(), |d| d.opacity(0.5))
-                        .when(!self.busy && self.ac_root.is_some(), |d| d.on_click(cx.listener(Self::choose_archive))),
-                ),
-            );
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .size(px(40.))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(theme::raised())
+                            .border_1()
+                            .border_color(theme::border())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icons::icon(icons::UPLOAD, 18.).text_color(theme::accent())),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("Install from archive"),
+                            )
+                            .child(
+                                div()
+                                    .w(px((text_w - 84.).max(220.)))
+                                    .text_xs()
+                                    .text_color(theme::muted())
+                                    .child(
+                                        "Pick a .zip, .7z or .rar with cars or tracks. Folders are found by ui_car.json, data.acd or ui_track.json anywhere inside the archive.",
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(text_w - PANEL_INSET))
+                    .text_xs()
+                    .text_color(theme::faint())
+                    .child(dest),
+            )
+            .child(div().flex().child(if can_pick {
+                primary_button_icon("choose-zip", icons::UPLOAD, "Choose archive…", None)
+                    .on_click(cx.listener(Self::choose_archive))
+            } else {
+                primary_button_disabled("choose-zip", "Choose archive…")
+            }));
+
+        let mut page = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .px_4()
+            .py_4()
+            .w_full()
+            .max_w(px(INSTALL_MAX_W + 32.))
+            .mx_auto()
+            .child(header)
+            .child(pick_card);
+
         if let Some(state) = &self.install {
             let name = state
                 .archive
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let mut list = panel()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().font_weight(FontWeight::BOLD).child(name))
+            let mut list = group_card()
+                .child(group_header(
+                    format!("Found {}", state.items.len()),
+                    Some(name.into()),
+                ))
                 .child(
                     div()
-                        .w(px(text_w - PANEL_INSET))
-                        .text_xs()
-                        .text_color(theme::muted())
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis_middle()
-                        .child(state.archive.display().to_string()),
-                )
-                .child(section_title(format!("Found {}", state.items.len())));
-            for item in &state.items {
+                        .px_4()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(theme::divider())
+                        .child(
+                            div()
+                                .w(px(text_w - PANEL_INSET))
+                                .text_xs()
+                                .text_color(theme::faint())
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis_middle()
+                                .child(state.archive.display().to_string()),
+                        ),
+                );
+            for (idx, item) in state.items.iter().enumerate() {
                 let kind = match item.kind {
                     install::Kind::Car => "Car",
                     install::Kind::Track => "Track",
                 };
                 list = list.child(
                     div()
+                        .px_4()
+                        .py_2()
                         .flex()
-                        .gap_2()
+                        .items_center()
+                        .gap_3()
                         .text_sm()
-                        .child(
-                            div()
-                                .w(px(60.))
-                                .flex_shrink_0()
-                                .text_color(theme::muted())
-                                .child(kind),
-                        )
+                        .when(idx + 1 < state.items.len(), |d| {
+                            d.border_b_1().border_color(theme::divider())
+                        })
+                        .child(badge(kind, BadgeTone::Neutral))
                         .child(div().flex_1().min_w_0().truncate().child(item.id.clone()))
                         .child(if item.exists {
-                            div()
-                                .flex_shrink_0()
-                                .text_color(theme::accent())
-                                .child("update, overwrites files")
+                            badge("Update · overwrites", BadgeTone::Warn)
                         } else {
-                            div().flex_shrink_0().text_color(theme::ok()).child("new")
+                            badge("New", BadgeTone::Ok)
                         }),
                 );
             }
@@ -5799,18 +6551,12 @@ impl CmApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        primary_button(
-                            "install",
-                            if self.busy {
-                                "Installing…"
-                            } else {
-                                "Install"
-                            },
-                        )
-                        .when(self.busy, |d| d.opacity(0.6))
-                        .when(!self.busy, |d| d.on_click(cx.listener(Self::do_install))),
-                    )
+                    .child(if self.busy {
+                        primary_button_disabled("install", "Installing…")
+                    } else {
+                        primary_button_icon("install", icons::DOWNLOAD, "Install", None)
+                            .on_click(cx.listener(Self::do_install))
+                    })
                     .when(!self.busy, |d| {
                         d.child(button("cancel-install", "Cancel").on_click(cx.listener(
                             |this, _, _, cx| {
@@ -5829,7 +6575,7 @@ impl CmApp {
     }
 
     fn settings_page(&self, text_w: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        const LABEL_W: f32 = 170.;
+        const LABEL_W: f32 = 176.;
         let label = |text: &'static str| {
             div()
                 .w(px(LABEL_W))
@@ -5851,8 +6597,9 @@ impl CmApp {
             div()
                 .flex()
                 .flex_col()
+                .gap_0p5()
                 .w_full()
-                .child(div().text_xs().text_color(theme::muted()).child(text))
+                .child(div().text_xs().text_color(theme::faint()).child(text))
                 .child(
                     div()
                         .w(px(text_w - PANEL_INSET))
@@ -5863,177 +6610,272 @@ impl CmApp {
                         .child(value),
                 )
         };
-        let hint = |text: &'static str| {
+        let hint_line = |text: &'static str| {
             div()
                 .w(px(text_w - PANEL_INSET))
                 .pl(px(LABEL_W + 12.))
                 .text_xs()
-                .text_color(theme::muted())
+                .text_color(theme::faint())
                 .child(text)
         };
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(div().text_xl().font_weight(FontWeight::BOLD).child("Settings"))
+                            .child(self.sub_tabs_control(cx)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::muted())
+                            .child("Application paths, Proton, Discord, and diagnostics"),
+                    ),
+            );
 
         let race_ini = self
             .ac_root
             .as_ref()
             .and_then(|r| paths::race_ini_path(r))
-            .map(|p| p.display().to_string())
+            .map(|p| shorten_path(&p))
             .unwrap_or_else(|| "not found (on Linux: run AC from Steam once)".into());
 
-        let game = panel()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(section_title("Game"))
-            .child(row(
-                "Assetto Corsa folder",
+        let game = group_card()
+            .child(group_header("Game & Proton", None))
+            .child(
                 div()
+                    .p_4()
                     .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .child(grow_input(self.in_root.clone()))
-                    .child(
-                        button("browse-root", "Browse…").on_click(cx.listener(Self::browse_root)),
-                    )
-                    .child(
-                        button("detect-root", "Auto-detect")
-                            .on_click(cx.listener(Self::detect_root)),
-                    )
-                    .into_any_element(),
-            ))
-            .when(!cfg!(windows), |d| {
-                let use_sdl = self.settings.proton_input.use_sdl;
-                let emulate = self.settings.proton_input.emulate_steam_input;
-                d.child(row(
-                    "Proton script",
-                    grow_input(self.in_proton.clone()).into_any_element(),
-                ))
-                .child(hint(
-                    "Leave empty to use the last Proton recorded in the prefix (shown below).",
-                ))
-                .child(row(
-                    "Controller input",
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            chip("proton-use-sdl", "Use SDL", use_sdl).on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.settings.proton_input.use_sdl =
-                                        !this.settings.proton_input.use_sdl;
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .child(
-                            chip(
-                                "proton-emulate-steam-input",
-                                "Emulate Steam Input",
-                                use_sdl && emulate,
+                    .flex_col()
+                    .gap_2p5()
+                    .child(row(
+                        "Assetto Corsa folder",
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .child(grow_input(self.in_root.clone()))
+                            .child(
+                                button_icon("browse-root", icons::FOLDER, "Browse…")
+                                    .on_click(cx.listener(Self::browse_root)),
                             )
-                            .when(!use_sdl, |c| c.opacity(0.45))
-                            .when(use_sdl, |c| {
-                                c.on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings.proton_input.emulate_steam_input =
-                                        !this.settings.proton_input.emulate_steam_input;
-                                    cx.notify();
-                                }))
-                            }),
-                        )
-                        .into_any_element(),
-                ))
-                .child(hint(
-                    "Sets PROTON_USE_SDL and PROTON_EMULATE_STEAMINPUT when SDL2 is available. Explicit env vars override these.",
-                ))
-            });
+                            .child(
+                                button("detect-root", "Auto-detect")
+                                    .on_click(cx.listener(Self::detect_root)),
+                            )
+                            .into_any_element(),
+                    ))
+                    .when(!cfg!(windows), |d| {
+                        let use_sdl = self.settings.proton_input.use_sdl;
+                        let emulate = self.settings.proton_input.emulate_steam_input;
+                        d.child(row(
+                            "Proton script",
+                            grow_input(self.in_proton.clone()).into_any_element(),
+                        ))
+                        .child(hint_line(
+                            "Leave empty to use the last Proton recorded in the prefix (shown below).",
+                        ))
+                        .child(row(
+                            "Controller input",
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    check_pill("proton-use-sdl", "Use SDL", use_sdl).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.settings.proton_input.use_sdl =
+                                                !this.settings.proton_input.use_sdl;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    check_pill(
+                                        "proton-emulate-steam-input",
+                                        "Emulate Steam Input",
+                                        use_sdl && emulate,
+                                    )
+                                    .when(!use_sdl, |c| c.opacity(0.45))
+                                    .when(use_sdl, |c| {
+                                        c.on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings.proton_input.emulate_steam_input =
+                                                !this.settings.proton_input.emulate_steam_input;
+                                            cx.notify();
+                                        }))
+                                    }),
+                                )
+                                .into_any_element(),
+                        ))
+                        .child(hint_line(
+                            "Sets PROTON_USE_SDL and PROTON_EMULATE_STEAMINPUT when SDL2 is available. Explicit env vars override these.",
+                        ))
+                    }),
+            );
 
-        let driver = panel()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(section_title("Driver"))
-            .child(row(
-                "Name",
+        let driver = group_card()
+            .child(group_header("Driver", None))
+            .child(
                 div()
-                    .w(px(280.))
-                    .child(self.in_driver.clone())
-                    .into_any_element(),
-            ))
-            .child(row(
-                "Nationality",
-                div()
-                    .w(px(80.))
-                    .child(self.in_nation.clone())
-                    .into_any_element(),
-            ))
-            .child(hint("Three-letter code, for example ITA, GBR or JOR."));
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(row(
+                        "Name",
+                        div()
+                            .w(px(280.))
+                            .child(self.in_driver.clone())
+                            .into_any_element(),
+                    ))
+                    .child(row(
+                        "Nationality",
+                        div()
+                            .w(px(80.))
+                            .child(self.in_nation.clone())
+                            .into_any_element(),
+                    ))
+                    .child(hint_line("Three-letter code, for example ITA, GBR or JOR.")),
+            );
 
         let discord_on = self.settings.discord_rpc;
-        let discord_panel = panel()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(section_title("Discord"))
-            .child(row(
-                "Rich Presence",
-                chip("settings-discord-rpc", if discord_on { "Enabled" } else { "Disabled" }, discord_on)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings.discord_rpc = !this.settings.discord_rpc;
-                        this.settings.discord_app_id = this.in_discord_app_id.read(cx).text().trim().to_owned();
-                        this.discord.configure(this.settings.discord_rpc, this.settings.discord_app_id.clone());
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            ))
-            .child(row(
-                "Application ID",
+        let discord_panel = group_card()
+            .child(group_header("Discord", None))
+            .child(
                 div()
-                    .w(px(280.))
-                    .child(self.in_discord_app_id.clone())
-                    .into_any_element(),
-            ))
-            .child(hint("Optional. Shows your car, track or online server in Discord via local IPC. Create an app at discord.com/developers/applications and paste its Application ID."));
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(row(
+                        "Rich Presence",
+                        segmented(vec![
+                            chip("settings-discord-on", "Enabled", discord_on).on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.discord_rpc = true;
+                                this.settings.discord_app_id = this.in_discord_app_id.read(cx).text().trim().to_owned();
+                                this.discord.configure(true, this.settings.discord_app_id.clone());
+                                cx.notify();
+                            })),
+                            chip("settings-discord-off", "Disabled", !discord_on).on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.discord_rpc = false;
+                                this.settings.discord_app_id = this.in_discord_app_id.read(cx).text().trim().to_owned();
+                                this.discord.configure(false, this.settings.discord_app_id.clone());
+                                cx.notify();
+                            })),
+                        ])
+                        .into_any_element(),
+                    ))
+                    .child(row(
+                        "Application ID",
+                        div()
+                            .w(px(280.))
+                            .child(self.in_discord_app_id.clone())
+                            .into_any_element(),
+                    ))
+                    .child(hint_line("Optional. Shows your car, track or online server in Discord via local IPC. Create an app at discord.com/developers/applications and paste its Application ID.")),
+            );
 
-        let downloads = panel()
-            .flex().flex_col().gap_2()
-            .child(section_title("Browser downloads"))
-            .child(div().text_xs().text_color(theme::muted()).child("Download directory (empty = default cache)"))
-            .child(div().flex().items_center().gap_2()
-                .child(grow_input(self.in_download_dir.clone()))
-                .child(button("browse-download-directory", "Browse…")
-                    .on_click(cx.listener(Self::browse_download_directory)))
-                .child(button("save-download-directory", "Save folder")
-                    .when(!self.download_working, |d| d.on_click(cx.listener(Self::save_download_directory)))
-                    .when(self.download_working, |d| d.opacity(0.5))))
-            .child(info("Current download directory", download_base_dir(self.settings.download_dir.as_deref()).display().to_string()))
-            .child(div().w(px(text_w - PANEL_INSET)).text_xs().text_color(theme::muted())
-                .child("Folder changes apply to new downloads only. Existing archives are not moved. Size and cleanup cover cm-rs archive downloads (.zip, .7z, .rar) only; active downloads are skipped."))
-            .child(div().flex().items_center().gap_2()
-                .child(div().text_sm().child(self.download_usage.clone()))
-                .child(button("refresh-download-size", "Refresh")
-                    .when(!self.download_working, |d| d.on_click(cx.listener(|this, _, _, cx| this.refresh_download_usage(cx))))
-                    .when(self.download_working, |d| d.opacity(0.5)))
-                .child(button("clear-downloads", "Clear archives…")
-                    .when(!self.download_working && !self.busy, |d| d.on_click(cx.listener(|this, _, _, cx| {
-                        this.clear_download_confirm = Some(download_base_dir(this.settings.download_dir.as_deref()));
-                        cx.notify();
-                    })))
-                    .when(self.download_working || self.busy, |d| d.opacity(0.5))))
-            .when_some(self.clear_download_confirm.as_ref(), |d, path| {
-                d.child(div().flex().flex_col().gap_2()
-                    .child(div().w(px(text_w - PANEL_INSET)).text_sm().text_color(theme::accent())
-                        .child(format!("Permanently delete the downloaded .zip, .7z and .rar archives in {}? Installed cars, tracks and other mods will NOT be deleted. Unrelated files and active downloads are kept. This cannot be undone.", path.display())))
-                    .child(div().flex().gap_2()
-                        .child(button("confirm-clear-downloads", "Delete downloaded archives")
-                            .when(!self.download_working && !self.busy, |d| d.on_click(cx.listener(|this, _, _, cx| this.run_download_maintenance(true, cx)))))
-                        .child(button("cancel-clear-downloads", "Cancel").on_click(cx.listener(|this, _, _, cx| {
-                            this.clear_download_confirm = None;
-                            cx.notify();
-                        })))))
-            });
+        let downloads = group_card()
+            .child(group_header("Browser downloads", Some(self.download_usage.clone().into())))
+            .child(
+                div()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(div().text_xs().text_color(theme::muted()).child("Download directory (empty = default cache)"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(grow_input(self.in_download_dir.clone()))
+                            .child(
+                                button_icon("browse-download-directory", icons::FOLDER, "Browse…")
+                                    .on_click(cx.listener(Self::browse_download_directory)),
+                            )
+                            .child(
+                                button("save-download-directory", "Save folder")
+                                    .when(!self.download_working, |d| d.on_click(cx.listener(Self::save_download_directory)))
+                                    .when(self.download_working, |d| d.opacity(0.5)),
+                            ),
+                    )
+                    .child(info("Current download directory", shorten_path(&download_base_dir(self.settings.download_dir.as_deref()))))
+                    .child(
+                        div()
+                            .w(px(text_w - PANEL_INSET))
+                            .text_xs()
+                            .text_color(theme::faint())
+                            .child("Folder changes apply to new downloads only. Existing archives are not moved. Size and cleanup cover cm-rs archive downloads (.zip, .7z, .rar) only; active downloads are skipped."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                button_icon("refresh-download-size", icons::REFRESH, "Refresh")
+                                    .when(!self.download_working, |d| d.on_click(cx.listener(|this, _, _, cx| this.refresh_download_usage(cx))))
+                                    .when(self.download_working, |d| d.opacity(0.5)),
+                            )
+                            .child(
+                                danger_button("clear-downloads", "Clear archives…", self.clear_download_confirm.is_some())
+                                    .when(!self.download_working && !self.busy, |d| d.on_click(cx.listener(|this, _, _, cx| {
+                                        this.clear_download_confirm = Some(download_base_dir(this.settings.download_dir.as_deref()));
+                                        cx.notify();
+                                    })))
+                                    .when(self.download_working || self.busy, |d| d.opacity(0.5)),
+                            ),
+                    )
+                    .when_some(self.clear_download_confirm.as_ref(), |d, path| {
+                        d.child(
+                            div()
+                                .p_3()
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::error_soft())
+                                .border_1()
+                                .border_color(theme::error_border())
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w(px(text_w - PANEL_INSET - 24.))
+                                        .text_xs()
+                                        .text_color(theme::error())
+                                        .child(format!("Permanently delete the downloaded .zip, .7z and .rar archives in {}? Installed cars, tracks and other mods will NOT be deleted. Unrelated files and active downloads are kept. This cannot be undone.", path.display())),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_2()
+                                        .child(
+                                            danger_button("confirm-clear-downloads", "Delete downloaded archives", true)
+                                                .when(!self.download_working && !self.busy, |d| d.on_click(cx.listener(|this, _, _, cx| this.run_download_maintenance(true, cx)))),
+                                        )
+                                        .child(button("cancel-clear-downloads", "Cancel").on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_download_confirm = None;
+                                            cx.notify();
+                                        }))),
+                                ),
+                        )
+                    }),
+            );
 
         let doctor_panel = {
             let can_run = self.ac_root.is_some() && !self.doctor_busy;
@@ -6041,38 +6883,24 @@ impl CmApp {
                 .doctor_report
                 .as_ref()
                 .is_some_and(|r| !r.missing_ac_fonts.is_empty());
-            let (summary_text, summary_color) = match &self.doctor_report {
-                _ if self.doctor_busy => ("Checking…".into(), theme::muted()),
+            let (summary_text, summary_tone) = match &self.doctor_report {
+                _ if self.doctor_busy => ("Checking…".to_owned(), BadgeTone::Neutral),
                 Some(r) => {
                     let (_, warn, fail) = r.counts();
-                    let col = if fail > 0 || warn > 0 {
-                        theme::error()
+                    let tone = if fail > 0 || warn > 0 {
+                        BadgeTone::Warn
                     } else {
-                        theme::ok()
+                        BadgeTone::Ok
                     };
-                    (r.summary(), col)
+                    (r.summary(), tone)
                 }
-                None => ("Not checked yet".into(), theme::muted()),
+                None => ("Not checked yet".to_owned(), BadgeTone::Neutral),
             };
-            let mut p = panel()
+            let mut body = div()
+                .p_4()
                 .flex()
                 .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(section_title("Proton & CSP Doctor"))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(summary_color)
-                                .child(summary_text),
-                        ),
-                )
+                .gap_3()
                 .child(
                     div()
                         .w(px(text_w - PANEL_INSET))
@@ -6089,7 +6917,7 @@ impl CmApp {
                         .items_center()
                         .gap_2()
                         .child(
-                            button("doctor-run", if self.doctor_busy { "Checking…" } else { "Run check" })
+                            button_icon("doctor-run", icons::WRENCH, if self.doctor_busy { "Checking…" } else { "Run check" })
                                 .when(can_run, |d| d.on_click(cx.listener(Self::run_doctor)))
                                 .when(!can_run, |d| d.opacity(0.5)),
                         )
@@ -6101,7 +6929,7 @@ impl CmApp {
                             )
                         })
                         .child(
-                            button("doctor-install-csp", "Install / update CSP…")
+                            button_icon("doctor-install-csp", icons::UPLOAD, "Install / update CSP…")
                                 .when(can_run && !self.busy, |d| {
                                     d.on_click(cx.listener(Self::install_csp_from_archive))
                                 })
@@ -6116,30 +6944,22 @@ impl CmApp {
                 let mut list = div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_1p5()
                     .pt_2()
                     .border_t_1()
-                    .border_color(theme::border());
+                    .border_color(theme::divider());
                 for c in &report.checks {
-                    let (badge, badge_color) = match c.status {
-                        CheckStatus::Ok => ("OK", theme::ok()),
-                        CheckStatus::Warn => ("WARN", theme::error()),
-                        CheckStatus::Fail => ("FAIL", theme::error()),
+                    let (badge_lbl, badge_tone) = match c.status {
+                        CheckStatus::Ok => ("OK", BadgeTone::Ok),
+                        CheckStatus::Warn => ("WARN", BadgeTone::Warn),
+                        CheckStatus::Fail => ("FAIL", BadgeTone::Warn),
                     };
                     let mut row_el = div().flex().flex_col().gap_0p5().py_0p5().child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .w(px(46.))
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(badge_color)
-                                    .child(badge),
-                            )
+                            .gap_2p5()
+                            .child(div().w(px(52.)).flex_shrink_0().flex().child(badge(badge_lbl, badge_tone)))
                             .child(
                                 div()
                                     .w(px(190.))
@@ -6163,7 +6983,7 @@ impl CmApp {
                     if let Some(hint_text) = &c.fix_hint {
                         row_el = row_el.child(
                             div()
-                                .pl(px(54.))
+                                .pl(px(62.))
                                 .w(px(text_w - PANEL_INSET))
                                 .text_xs()
                                 .text_color(theme::faint())
@@ -6172,55 +6992,68 @@ impl CmApp {
                     }
                     list = list.child(row_el);
                 }
-                p = p.child(list);
+                body = body.child(list);
             }
-            p
+            group_card()
+                .child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(theme::divider())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::muted())
+                                .child("PROTON & CSP DOCTOR"),
+                        )
+                        .child(badge(summary_text, summary_tone)),
+                )
+                .child(body)
         };
 
-        let detected = panel()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(section_title("Detected"))
-            .child(info("race.ini", race_ini))
-            .when(!cfg!(windows), |d| {
-                let proton = self
-                    .ac_root
-                    .as_ref()
-                    .and_then(|r| launch::find_proton(r))
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "none found".into());
-                d.child(info("Proton", proton))
-            })
-            .child(info(
-                "Settings file",
-                ac_core::settings::path()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default(),
-            ));
+        let detected = group_card()
+            .child(group_header("Detected paths", None))
+            .child(
+                div()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(info("race.ini", race_ini))
+                    .when(!cfg!(windows), |d| {
+                        let proton = self
+                            .ac_root
+                            .as_ref()
+                            .and_then(|r| launch::find_proton(r))
+                            .map(|p| shorten_path(&p))
+                            .unwrap_or_else(|| "none found".into());
+                        d.child(info("Proton", proton))
+                    })
+                    .child(info(
+                        "Settings file",
+                        ac_core::settings::path()
+                            .map(|p| shorten_path(&p))
+                            .unwrap_or_default(),
+                    )),
+            );
 
         div().id("settings").size_full().overflow_y_scroll().child(
             settings_column()
                 .flex()
                 .flex_col()
-                .gap_3()
+                .gap_4()
                 .py_4()
-                .child(
-                    div()
-                        .text_xl()
-                        .font_weight(FontWeight::BOLD)
-                        .child("Settings"),
-                )
-                .child(downloads)
+                .child(header)
                 .child(game)
                 .child(driver)
                 .child(discord_panel)
-                .child(
-                    div().flex().justify_end().child(
-                        primary_button_pad("save-settings", "Save", self.pad_label(NavAction::Primary))
-                            .on_click(cx.listener(Self::save_settings)),
-                    ),
-                )
+                .child(downloads)
                 .child(doctor_panel)
                 .child(detected),
         )
