@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ac_core::{acd, content, install, online, paths};
+use ac_core::{acd, apps, content, install, online, paths};
 
 const USAGE: &str = "\
 usage: cm-rs [command]
@@ -11,9 +11,11 @@ With no command, opens the GUI.
 
   acd unpack <data.acd> [out_dir]   decrypt data.acd (default: <car>/data)
   acd pack <data_dir> [data.acd]    encrypt a data folder (default: <car>/data.acd)
-  list cars|tracks|events [ac_root]        list installed content
+  list cars|tracks|events|apps [ac_root]   list installed content or apps
+  apps enable|disable <id> [ac_root]       toggle a Python or Lua app
   check [cars|tracks] [ac_root]            detect missing items in cars/tracks
-  install <mod.zip|7z|rar> [ac_root] install cars/tracks from an archive
+  install <mod.zip|7z|rar|ini> [ac_root] [--car <car_id>]
+                                    install cars, tracks, skins, PP filters, apps, weather, or sounds
   online list [count]               busiest lobby servers with ping
   online info <host:http_port>      one server: session, cars, free slots
   online join <host:http_port> <car> [password]
@@ -238,16 +240,89 @@ fn run_inner(args: &[String]) -> anyhow::Result<()> {
             for error in &catalog.errors { eprintln!("{error}"); }
             anyhow::ensure!(catalog.errors.is_empty(), "Catalog contains unreadable events");
         }
-        ["check", rest @ ..] => check_content(rest)?,
-        ["install", zip, rest @ ..] => {
+        ["list", "apps", rest @ ..] => {
             let r = root(rest.first())?;
-            let zip = Path::new(zip);
-            let items = install::plan(zip, &r)?;
-            for i in &items {
-                println!("{:?} {} -> {}{}", i.kind, i.id, i.target.display(), if i.exists { " (update)" } else { "" });
+            let scan = apps::scan(&r);
+            if let Some(w) = &scan.warning {
+                eprintln!("warning: {w}");
             }
-            let n = install::install(zip, &items)?;
-            if let Err(e) = ac_core::mods::record_install(&r, zip, &items) {
+            for app in &scan.apps {
+                println!(
+                    "{:<8} {:<9} {:<28} {}",
+                    app.kind.label(),
+                    if app.enabled { "enabled" } else { "disabled" },
+                    app.id,
+                    app.name
+                );
+            }
+        }
+        ["apps", action @ ("enable" | "disable"), id, rest @ ..] => {
+            let r = root(rest.first())?;
+            let enable = *action == "enable";
+            let scan = apps::scan(&r);
+            let found = scan
+                .apps
+                .iter()
+                .find(|a| a.id.eq_ignore_ascii_case(id))
+                .ok_or_else(|| anyhow::anyhow!("app '{id}' not found in apps/python or apps/lua"))?;
+            apps::set_enabled(&r, found.kind, &found.id, enable)?;
+            println!(
+                "{} {} app {}",
+                if enable { "enabled" } else { "disabled" },
+                found.kind.label(),
+                found.id
+            );
+        }
+        ["check", rest @ ..] => check_content(rest)?,
+        ["install", archive, rest @ ..] => {
+            let mut ac_root_arg: Option<&str> = None;
+            let mut car_override: Option<&str> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if rest[i] == "--car" {
+                    car_override = rest.get(i + 1).copied();
+                    anyhow::ensure!(car_override.is_some(), "--car requires a car folder ID");
+                    i += 2;
+                } else if ac_root_arg.is_none() {
+                    ac_root_arg = Some(rest[i]);
+                    i += 1;
+                } else {
+                    anyhow::bail!("unexpected argument: {}", rest[i]);
+                }
+            }
+            let r = root(ac_root_arg.as_ref())?;
+            let archive = Path::new(archive);
+            let mut items = install::plan(archive, &r)?;
+            for item in &mut items {
+                if item.needs_car {
+                    if let Some(car_id) = car_override {
+                        item.set_target_car(&r, car_id)?;
+                    } else {
+                        anyhow::bail!(
+                            "{} '{}' has no car folder in the archive; pass --car <car_id>",
+                            item.kind.label(),
+                            item.id
+                        );
+                    }
+                }
+            }
+            for i in &items {
+                let extra = i
+                    .detail
+                    .as_deref()
+                    .map(|d| format!(" [{d}]"))
+                    .unwrap_or_default();
+                println!(
+                    "{} {} -> {}{}{}",
+                    i.kind.label(),
+                    i.id,
+                    i.target.display(),
+                    extra,
+                    if i.exists { " (update)" } else { "" }
+                );
+            }
+            let n = install::install(archive, &items)?;
+            if let Err(e) = ac_core::mods::record_install(&r, archive, &items) {
                 eprintln!("warning: couldn't update mod manifest: {e:#}");
             }
             println!("wrote {n} files");

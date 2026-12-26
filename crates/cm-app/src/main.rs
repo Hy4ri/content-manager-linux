@@ -1,4 +1,5 @@
 mod app;
+mod apps_view;
 mod browser_downloads;
 mod browser_engine;
 mod browser_tabs;

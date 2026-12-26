@@ -1,7 +1,7 @@
 //! The main window: Quick Drive, Cars, Tracks, Install and Settings pages.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::path::PathBuf;
@@ -17,14 +17,15 @@ use ac_core::settings::{PickerView, Settings};
 use ac_core::doctor::{self, CheckStatus, DoctorReport};
 use ac_core::{acd, install, launch, mods, paths, update};
 use gpui::{
-    App, Bounds, BoxShadow, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle,
-    Focusable, FontWeight, KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, ScrollHandle,
-    ScrollStrategy, SharedString, Stateful, UniformListScrollHandle, Window, canvas, deferred,
-    div, img, linear_color_stop, linear_gradient, point, prelude::*, px, relative,
+    App, Bounds, BoxShadow, ClickEvent, ClipboardItem, Context, Div, Entity, ExternalPaths,
+    FocusHandle, Focusable, FontWeight, KeyDownEvent, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Pixels,
+    ScrollHandle, ScrollStrategy, SharedString, Stateful, UniformListScrollHandle, Window, canvas,
+    deferred, div, img, linear_color_stop, linear_gradient, point, prelude::*, px, relative,
     transparent_black, uniform_list,
 };
 
+use crate::apps_view::{AppsNavigate, AppsTarget, AppsView};
 use crate::browser_downloads::{download_base_dir, manage_archives};
 use crate::browser_tabs::BrowserTabs as BrowserView;
 use crate::browser_view::PreviewDownload;
@@ -63,6 +64,7 @@ enum Page {
     Results,
     Install,
     InstalledMods,
+    Apps,
     Browser,
     Game,
     Csp,
@@ -82,7 +84,7 @@ const TABS: [(&str, &[Page]); 9] = [
     ("Career", &[Page::Career]),
     ("Events", &[Page::SpecialEvents]),
     ("Replays", &[Page::Replays, Page::Results]),
-    ("Mods", &[Page::Browser, Page::Install, Page::InstalledMods]),
+    ("Mods", &[Page::Browser, Page::Install, Page::InstalledMods, Page::Apps]),
     ("Settings", &[Page::Game, Page::Csp, Page::Settings]),
 ];
 
@@ -116,6 +118,7 @@ fn page_label(page: Page) -> &'static str {
         Page::Browser => "Get mods",
         Page::Install => "Install",
         Page::InstalledMods => "Installed",
+        Page::Apps => "Apps",
         Page::Game => "Game",
         Page::Csp => "CSP",
         Page::Settings => "App",
@@ -188,11 +191,15 @@ pub(crate) enum PickerKind {
     Track,
     GridAdd,
     GridReplace(usize),
+    InstallCar(usize),
 }
 
 impl PickerKind {
     pub(crate) fn is_car(self) -> bool {
-        matches!(self, Self::Car | Self::GridAdd | Self::GridReplace(_))
+        matches!(
+            self,
+            Self::Car | Self::GridAdd | Self::GridReplace(_) | Self::InstallCar(_)
+        )
     }
 }
 
@@ -522,6 +529,7 @@ pub struct CmApp {
     browser: Option<Entity<BrowserView>>,
     events: Option<Entity<EventsView>>,
     mods_view: Option<Entity<ModsView>>,
+    apps_view: Option<Entity<AppsView>>,
     csp_view: Option<Entity<CspView>>,
     online: Option<Entity<OnlineView>>,
     replays_view: Option<Entity<ReplaysView>>,
@@ -614,6 +622,7 @@ pub struct CmApp {
     time_dragging: bool,
 
     install: Option<InstallState>,
+    install_queue: VecDeque<PathBuf>,
     install_generation: u64,
     busy: bool,
     status: Option<(String, bool)>,
@@ -628,6 +637,7 @@ pub struct CmApp {
     discord: ac_core::discord::RichPresence,
     download_usage: String,
     download_working: bool,
+    download_clearing: bool,
     clear_download_confirm: Option<PathBuf>,
     doctor_report: Option<DoctorReport>,
     doctor_busy: bool,
@@ -886,6 +896,7 @@ impl CmApp {
             browser: None,
             events: None,
             mods_view: None,
+            apps_view: None,
             csp_view: None,
             online: None,
             replays_view: None,
@@ -970,6 +981,7 @@ impl CmApp {
             time_rail: Rc::default(),
             time_dragging: false,
             install: None,
+            install_queue: VecDeque::new(),
             install_generation: 0,
             busy: false,
             status: None,
@@ -983,6 +995,7 @@ impl CmApp {
             discord,
             download_usage: "Not measured yet".into(),
             download_working: false,
+            download_clearing: false,
             clear_download_confirm: None,
             doctor_report: None,
             doctor_busy: false,
@@ -1865,6 +1878,7 @@ impl CmApp {
         if changed {
             self.game_cfg = None;
             self.mods_view = None;
+            self.apps_view = None;
             self.csp_view = None;
             self.online = None;
             self.replays_view = None;
@@ -1894,6 +1908,7 @@ impl CmApp {
             self.install = None;
         }
         self.download_working = true;
+        self.download_clearing = clear;
         self.download_usage = if clear {
             "Clearing archives…"
         } else {
@@ -1909,6 +1924,7 @@ impl CmApp {
             }).await;
             this.update(cx, |this, cx| {
                 this.download_working = false;
+                this.download_clearing = false;
                 match result {
                     Ok((removed, (count, bytes))) => {
                         this.download_usage = format!("{count} archives · {}", crate::browser_view::format_bytes(bytes as i64));
@@ -2196,7 +2212,7 @@ impl CmApp {
     }
 
     fn preview_archive(&mut self, archive: PathBuf, cx: &mut Context<Self>) {
-        if self.download_working {
+        if self.download_clearing {
             return self.set_status("Wait for download storage maintenance to finish.", true, cx);
         }
         let Some(root) = self.ac_root.clone() else {
@@ -2250,6 +2266,59 @@ impl CmApp {
         .detach();
     }
 
+    fn on_drop_files(
+        &mut self,
+        paths: &ExternalPaths,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ac_root.is_none() {
+            self.page = Page::Install;
+            return self.set_status(
+                "Set your Assetto Corsa folder in Settings before installing mods.",
+                true,
+                cx,
+            );
+        }
+        if self.busy {
+            return self.set_status("Wait for the current install to finish.", true, cx);
+        }
+        let mut dropped_files = Vec::new();
+        let mut saw_dir = false;
+        for path in paths.paths() {
+            if path.is_file() {
+                dropped_files.push(path.clone());
+            } else if path.is_dir() {
+                saw_dir = true;
+            }
+        }
+        if dropped_files.is_empty() {
+            self.page = Page::Install;
+            let msg = if saw_dir {
+                "Drop a .zip, .7z, .rar archive or PP filter .ini file (folders are not supported)."
+            } else {
+                "No readable mod file found in the dropped items."
+            };
+            return self.set_status(msg, true, cx);
+        }
+        self.picker = None;
+        self.grid_editor_open = false;
+        self.support_open = false;
+        self.weather_menu = None;
+        self.wfx_ctrl_menu = None;
+        let first = dropped_files.remove(0);
+        for extra in dropped_files {
+            self.install_queue.push_back(extra);
+        }
+        self.preview_archive(first, cx);
+    }
+
+    fn preview_next_queued(&mut self, cx: &mut Context<Self>) {
+        if let Some(next) = self.install_queue.pop_front() {
+            self.preview_archive(next, cx);
+        }
+    }
+
     fn choose_archive(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.ac_root.is_none() {
             return;
@@ -2257,28 +2326,45 @@ impl CmApp {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
-            prompt: Some("Select a mod archive (.zip, .7z or .rar)".into()),
+            multiple: true,
+            prompt: Some("Select mod archive (.zip, .7z, .rar) or PP filter (.ini)".into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
                 return;
             };
-            let Some(archive) = paths.into_iter().next() else {
+            let mut iter = paths.into_iter();
+            let Some(first) = iter.next() else {
                 return;
             };
-            this.update(cx, |this, cx| this.preview_archive(archive, cx))
-                .ok();
+            let rest: Vec<PathBuf> = iter.collect();
+            this.update(cx, |this, cx| {
+                for extra in rest {
+                    this.install_queue.push_back(extra);
+                }
+                this.preview_archive(first, cx);
+            })
+            .ok();
         })
         .detach();
     }
 
     fn do_install(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.download_working {
+        if self.download_clearing {
             return self.set_status("Wait for download storage maintenance to finish.", true, cx);
         }
         if self.busy {
             return;
+        }
+        let Some(state) = self.install.as_ref() else {
+            return;
+        };
+        if state.items.iter().any(|i| i.needs_car) {
+            return self.set_status(
+                "Choose a target car for every skin or sound mod before installing.",
+                true,
+                cx,
+            );
         }
         let Some(state) = self.install.take() else {
             return;
@@ -2291,6 +2377,16 @@ impl CmApp {
             );
             return;
         }
+        let has_python_app = state
+            .items
+            .iter()
+            .any(|i| i.kind == install::Kind::PythonApp);
+        let has_app = state.items.iter().any(|i| {
+            matches!(
+                i.kind,
+                install::Kind::PythonApp | install::Kind::LuaApp | install::Kind::Weather
+            )
+        });
         self.busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -2318,18 +2414,29 @@ impl CmApp {
                         } else {
                             format!("{files} files")
                         };
+                        let py_hint = if has_python_app {
+                            " Enable Python apps in Mods > Apps."
+                        } else {
+                            ""
+                        };
                         let msg = if let Some(err) = manifest_warn {
                             format!(
-                                "Installed {items_label}, {files_label} (manifest warning: {err:#})."
+                                "Installed {items_label}, {files_label} (manifest warning: {err:#}).{py_hint}"
                             )
                         } else {
-                            format!("Installed {items_label}, {files_label}.")
+                            format!("Installed {items_label}, {files_label}.{py_hint}")
                         };
                         this.set_status(msg, false, cx);
                         if let Some(mods_view) = &this.mods_view {
                             mods_view.update(cx, |view, cx| view.refresh(cx));
                         }
+                        if has_app
+                            && let Some(apps_view) = &this.apps_view
+                        {
+                            apps_view.update(cx, |view, cx| view.refresh(cx));
+                        }
                         this.reload(cx);
+                        this.preview_next_queued(cx);
                     }
                     Err(e) => this.set_status(format!("Install failed: {e:#}"), true, cx),
                 }
@@ -3143,6 +3250,40 @@ impl CmApp {
         }
     }
 
+    fn ensure_apps(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.ac_root.clone() else {
+            return;
+        };
+        if self.apps_view.as_ref().is_some_and(|v| v.read(cx).root != root) {
+            self.apps_view = None;
+        }
+        if self.apps_view.is_none() {
+            let view = cx.new(|cx| AppsView::new(root, cx));
+            cx.subscribe_in(&view, window, |this, _, event: &AppsNavigate, window, cx| {
+                let target = match event.0 {
+                    AppsTarget::Browser => Page::Browser,
+                    AppsTarget::Install => Page::Install,
+                };
+                this.goto_page(target, window, cx);
+            })
+            .detach();
+            cx.subscribe_in(&view, window, |this, _, event: &SwitchSubTab, window, cx| {
+                this.switch_sub_tab(event.0, window, cx);
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                v.set_input_device(self.input_device, cx);
+                v.set_connected_pad(self.connected_pad, cx);
+            });
+            self.apps_view = Some(view);
+        } else if let Some(view) = &self.apps_view {
+            view.update(cx, |v, cx| {
+                v.set_input_device(self.input_device, cx);
+                v.set_connected_pad(self.connected_pad, cx);
+            });
+        }
+    }
+
     fn ensure_csp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.ac_root.clone() else { return };
         if self.csp_view.as_ref().is_some_and(|v| v.read(cx).root != root) {
@@ -3665,6 +3806,9 @@ impl CmApp {
         if page == Page::InstalledMods {
             self.ensure_mods(window, cx);
         }
+        if page == Page::Apps {
+            self.ensure_apps(window, cx);
+        }
         if page == Page::Browser {
             self.ensure_browser(window, cx);
         }
@@ -3761,6 +3905,9 @@ impl CmApp {
         }
         if let Some(mods_view) = &self.mods_view {
             mods_view.update(cx, |v, cx| v.set_connected_pad(pad, cx));
+        }
+        if let Some(apps_view) = &self.apps_view {
+            apps_view.update(cx, |v, cx| v.set_connected_pad(pad, cx));
         }
         if let Some(csp_view) = &self.csp_view {
             csp_view.update(cx, |v, cx| v.set_connected_pad(pad, cx));
@@ -3893,6 +4040,18 @@ impl CmApp {
                         view.pad(name, cx)
                     })
                 });
+            if handled || name != "B" {
+                return;
+            }
+        }
+        if self.page == Page::Apps && !matches!(name, "LSHOULDER" | "RSHOULDER" | "LTRIGGER" | "RTRIGGER") {
+            let device = self.input_device;
+            let handled = self.apps_view.as_ref().is_some_and(|apps| {
+                apps.update(cx, |view, cx| {
+                    view.set_input_device(device, cx);
+                    view.pad(name, cx)
+                })
+            });
             if handled || name != "B" {
                 return;
             }
@@ -4448,7 +4607,7 @@ impl CmApp {
                 hints.push(h(NavAction::Search, "Refresh"));
                 hints.push(h(NavAction::Back, "Back"));
             }
-            Page::InstalledMods => {
+            Page::InstalledMods | Page::Apps => {
                 hints.push(h(NavAction::SubPrev, "Prev page"));
                 hints.push(h(NavAction::SubNext, "Next page"));
                 hints.push(hint(&format!("{} ↕", dev.label(NavAction::Up)), "Move"));
@@ -5144,6 +5303,12 @@ impl CmApp {
                 .custom_opponents
                 .get(slot)
                 .and_then(|o| self.content.cars.iter().position(|c| c.id == o.car_id)),
+            PickerKind::InstallCar(item_idx) => self
+                .install
+                .as_ref()
+                .and_then(|s| s.items.get(item_idx))
+                .and_then(|i| i.target_car.as_deref())
+                .and_then(|cid| self.content.cars.iter().position(|c| c.id == cid)),
         };
         let view = self.picker_view();
         self.picker_focus = current.and_then(|c| view.iter().position(|&i| i == c)).unwrap_or(0);
@@ -5159,6 +5324,20 @@ impl CmApp {
             PickerKind::Track => self.track = Some(ix),
             PickerKind::GridAdd => self.grid_add_car(ix, cx),
             PickerKind::GridReplace(slot) => self.grid_replace_car(slot, ix, cx),
+            PickerKind::InstallCar(item_idx) => {
+                if let Some(car) = self.content.cars.get(ix) {
+                    let car_id = car.id.clone();
+                    if let Some(state) = &mut self.install
+                        && let Some(item) = state.items.get_mut(item_idx)
+                    {
+                        if let Err(e) = item.set_target_car(&state.root, &car_id) {
+                            self.set_status(format!("{e:#}"), true, cx);
+                        } else {
+                            self.status = None;
+                        }
+                    }
+                }
+            }
         }
         self.picker = None;
         self.sort_menu_open = false;
@@ -5558,8 +5737,21 @@ impl CmApp {
             }
             return;
         }
-        // Typing into a CSP text field is not navigation; Esc hands focus back.
+        // Typing into a CSP or Apps text field is not navigation; Esc hands focus back.
         if self.page == Page::Csp && self.csp_view.as_ref().is_some_and(|v| v.read(cx).input_focused(window, cx)) {
+            if key == "escape" {
+                window.focus(&self.root_focus, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+        if self.page == Page::Apps
+            && self
+                .apps_view
+                .as_ref()
+                .is_some_and(|v| v.read(cx).is_text_focused(window, cx))
+        {
             if key == "escape" {
                 window.focus(&self.root_focus, cx);
                 cx.stop_propagation();
@@ -6963,7 +7155,10 @@ impl CmApp {
         // Tracks overlay their map and layout count: sibling layouts often share one preview image.
         let mut overlay: Option<(Option<Arc<ac_core::ai_line::RacingLine>>, Option<PathBuf>, usize)> = None;
         let (ix, title, sub, image, current, health) = match kind {
-            PickerKind::Car | PickerKind::GridAdd | PickerKind::GridReplace(_) => {
+            PickerKind::Car
+            | PickerKind::GridAdd
+            | PickerKind::GridReplace(_)
+            | PickerKind::InstallCar(_) => {
                 let ix = self.cars_view[pos];
                 let c = &self.content.cars[ix];
                 let sub = [c.brand.clone(), c.class.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
@@ -6974,6 +7169,12 @@ impl CmApp {
                         .custom_opponents
                         .get(slot)
                         .is_some_and(|o| o.car_id == c.id),
+                    PickerKind::InstallCar(item_idx) => self
+                        .install
+                        .as_ref()
+                        .and_then(|s| s.items.get(item_idx))
+                        .and_then(|i| i.target_car.as_deref())
+                        == Some(c.id.as_str()),
                     PickerKind::Track => false,
                 };
                 (ix, c.name.clone(), sub, c.preview().map(|p| p.to_path_buf()), is_cur, &c.health)
@@ -7133,7 +7334,10 @@ impl CmApp {
         };
 
         match kind {
-            PickerKind::Car | PickerKind::GridAdd | PickerKind::GridReplace(_) => {
+            PickerKind::Car
+            | PickerKind::GridAdd
+            | PickerKind::GridReplace(_)
+            | PickerKind::InstallCar(_) => {
                 let ix = self.cars_view[pos];
                 let c = &self.content.cars[ix];
                 let current = match kind {
@@ -7142,6 +7346,12 @@ impl CmApp {
                         .custom_opponents
                         .get(slot)
                         .is_some_and(|o| o.car_id == c.id),
+                    PickerKind::InstallCar(item_idx) => self
+                        .install
+                        .as_ref()
+                        .and_then(|s| s.items.get(item_idx))
+                        .and_then(|i| i.target_car.as_deref())
+                        == Some(c.id.as_str()),
                     _ => false,
                 };
                 let meta = [
@@ -7753,6 +7963,7 @@ impl CmApp {
             let heading = match kind {
                 PickerKind::GridAdd => "Add AI car to grid",
                 PickerKind::GridReplace(_) => "Choose AI car",
+                PickerKind::InstallCar(_) => "Choose target car",
                 _ => "Choose a car",
             };
             (
@@ -8514,7 +8725,7 @@ impl CmApp {
         let dest = self
             .ac_root
             .as_ref()
-            .map(|r| format!("Installs into {}", shorten_path(&r.join("content"))))
+            .map(|r| format!("Installs into {}", shorten_path(r)))
             .unwrap_or_else(|| "Set the Assetto Corsa folder in Settings first.".into());
         let header = div()
             .flex()
@@ -8538,16 +8749,23 @@ impl CmApp {
                         div()
                             .text_xs()
                             .text_color(theme::muted())
-                            .child("Install local car and track archives"),
+                            .child("Drop archives anywhere in the window or pick files: cars, tracks, skins, PP filters, apps, weather, sounds"),
                     ),
             );
 
         let can_pick = !self.busy && self.ac_root.is_some();
+        let queued = self.install_queue.len();
         let pick_card = panel()
+            .id("install-drop-zone")
             .p_5()
             .flex()
             .flex_col()
             .gap_3()
+            .drag_over::<ExternalPaths>(|style, _, _, _| {
+                style
+                    .border_color(theme::accent())
+                    .bg(theme::accent_soft())
+            })
             .child(
                 div()
                     .flex()
@@ -8574,9 +8792,21 @@ impl CmApp {
                             .gap_0p5()
                             .child(
                                 div()
-                                    .text_base()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("Install from archive"),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("Drop mod archive or choose a file"),
+                                    )
+                                    .when(queued > 0, |d| {
+                                        d.child(badge(
+                                            format!("{queued} more queued"),
+                                            BadgeTone::Neutral,
+                                        ))
+                                    }),
                             )
                             .child(
                                 div()
@@ -8584,7 +8814,7 @@ impl CmApp {
                                     .text_xs()
                                     .text_color(theme::muted())
                                     .child(
-                                        "Pick a .zip, .7z or .rar with cars or tracks. Folders are found by ui_car.json, data.acd or ui_track.json anywhere inside the archive.",
+                                        "Supports .zip, .7z, .rar and standalone PP filter .ini files. Detects cars, tracks, skins, PP filters, Python/Lua apps, Pure/Sol/weather packages, and sound mods.",
                                     ),
                             ),
                     ),
@@ -8596,12 +8826,26 @@ impl CmApp {
                     .text_color(theme::faint())
                     .child(dest),
             )
-            .child(div().flex().child(if can_pick {
-                primary_button_icon("choose-zip", icons::UPLOAD, "Choose archive…", None)
-                    .on_click(cx.listener(Self::choose_archive))
-            } else {
-                primary_button_disabled("choose-zip", "Choose archive…")
-            }));
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(if can_pick {
+                        primary_button_icon("choose-zip", icons::UPLOAD, "Choose archive…", None)
+                            .on_click(cx.listener(Self::choose_archive))
+                    } else {
+                        primary_button_disabled("choose-zip", "Choose archive…")
+                    })
+                    .when(queued > 0 && !self.busy, |d| {
+                        d.child(button("clear-install-queue", "Clear queue").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.install_queue.clear();
+                                cx.notify();
+                            }),
+                        ))
+                    }),
+            );
 
         let mut page = div()
             .flex()
@@ -8621,6 +8865,7 @@ impl CmApp {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            let unresolved = state.items.iter().any(|i| i.needs_car);
             let mut list = group_card()
                 .child(group_header(
                     format!("Found {}", state.items.len()),
@@ -8644,14 +8889,17 @@ impl CmApp {
                         ),
                 );
             for (idx, item) in state.items.iter().enumerate() {
-                let kind = match item.kind {
-                    install::Kind::Car => "Car",
-                    install::Kind::Track => "Track",
+                let can_pick_car = matches!(item.kind, install::Kind::Skin | install::Kind::Sound)
+                    && (item.needs_car || item.target_car.is_some());
+                let car_btn_label = if let Some(car_id) = &item.target_car {
+                    format!("Car: {car_id}")
+                } else {
+                    "Choose car…".to_string()
                 };
                 list = list.child(
                     div()
                         .px_4()
-                        .py_2()
+                        .py_2p5()
                         .flex()
                         .items_center()
                         .gap_3()
@@ -8659,9 +8907,46 @@ impl CmApp {
                         .when(idx + 1 < state.items.len(), |d| {
                             d.border_b_1().border_color(theme::divider())
                         })
-                        .child(badge(kind, BadgeTone::Neutral))
-                        .child(div().flex_1().min_w_0().truncate().child(item.id.clone()))
-                        .child(if item.exists {
+                        .child(badge(item.kind.label(), BadgeTone::Neutral))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .w(px((text_w - 360.).max(160.)))
+                                        .truncate()
+                                        .child(item.id.clone()),
+                                )
+                                .when_some(item.detail.clone(), |d, detail| {
+                                    d.child(
+                                        div()
+                                            .w(px((text_w - 360.).max(160.)))
+                                            .text_xs()
+                                            .text_color(if item.needs_car {
+                                                theme::error()
+                                            } else {
+                                                theme::muted()
+                                            })
+                                            .truncate()
+                                            .child(detail),
+                                    )
+                                }),
+                        )
+                        .when(can_pick_car && !self.content.cars.is_empty(), |d| {
+                            d.child(button(("install-pick-car", idx), car_btn_label).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.open_picker(PickerKind::InstallCar(idx), window);
+                                    cx.notify();
+                                }),
+                            ))
+                        })
+                        .child(if item.needs_car {
+                            badge("Pick a car", BadgeTone::Warn)
+                        } else if item.exists {
                             badge("Update · overwrites", BadgeTone::Warn)
                         } else {
                             badge("New", BadgeTone::Ok)
@@ -8675,14 +8960,18 @@ impl CmApp {
                     .gap_2()
                     .child(if self.busy {
                         primary_button_disabled("install", "Installing…")
+                    } else if unresolved {
+                        primary_button_disabled("install", "Choose target car first")
                     } else {
                         primary_button_icon("install", icons::DOWNLOAD, "Install", None)
                             .on_click(cx.listener(Self::do_install))
                     })
                     .when(!self.busy, |d| {
-                        d.child(button("cancel-install", "Cancel").on_click(cx.listener(
+                        let cancel_label = if queued > 0 { "Skip" } else { "Cancel" };
+                        d.child(button("cancel-install", cancel_label).on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.install = None;
+                                this.preview_next_queued(cx);
                                 cx.notify();
                             },
                         )))
@@ -9240,6 +9529,18 @@ impl Render for CmApp {
                             .into_any_element()
                     }
                 }
+                Page::Apps => {
+                    if let Some(apps_view) = &self.apps_view {
+                        div().size_full().child(apps_view.clone()).into_any_element()
+                    } else {
+                        div()
+                            .p_4()
+                            .text_sm()
+                            .text_color(theme::muted())
+                            .child("Set your Assetto Corsa folder in Settings to manage Python and Lua apps.")
+                            .into_any_element()
+                    }
+                }
                 Page::Browser => div()
                     .size_full()
                     .children(self.browser.clone())
@@ -9302,6 +9603,11 @@ impl Render for CmApp {
             .text_color(theme::text())
             .relative()
             .track_focus(&self.root_focus)
+            .can_drop(|value, _, _| value.is::<ExternalPaths>())
+            .drag_over::<ExternalPaths>(|style, _, _, _| {
+                style.border_2().border_color(theme::accent())
+            })
+            .on_drop(cx.listener(Self::on_drop_files))
             .on_key_down(cx.listener(Self::root_key))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                 if this.time_dragging {
@@ -9319,6 +9625,9 @@ impl Render for CmApp {
                     }
                     if let Some(mods_view) = &this.mods_view {
                         mods_view.update(cx, |v, cx| v.set_input_device(InputDevice::Mouse, cx));
+                    }
+                    if let Some(apps_view) = &this.apps_view {
+                        apps_view.update(cx, |v, cx| v.set_input_device(InputDevice::Mouse, cx));
                     }
                     if let Some(csp_view) = &this.csp_view {
                         csp_view.update(cx, |v, cx| v.set_input_device(InputDevice::Mouse, cx));
@@ -9364,5 +9673,40 @@ impl Render for CmApp {
                     .child(self.picker_sheet(cx))
             }))
             .children(self.support_modal_overlay(cx))
+            .when(cx.has_active_drag(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(theme::TOP_BAR_H + 12.))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px_4()
+                                .py_2()
+                                .rounded(px(theme::RADIUS_MD))
+                                .bg(theme::surface())
+                                .border_1()
+                                .border_color(theme::accent())
+                                .shadow(vec![BoxShadow {
+                                    color: theme::shadow().into(),
+                                    offset: point(px(0.), px(6.)),
+                                    blur_radius: px(20.),
+                                    spread_radius: px(0.),
+                                    inset: false,
+                                }])
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::text())
+                                .child(icons::icon(icons::UPLOAD, 16.).text_color(theme::accent()))
+                                .child("Drop archive or PP filter .ini to install"),
+                        ),
+                )
+            })
     }
 }
