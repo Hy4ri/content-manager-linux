@@ -7,6 +7,7 @@ mod browser_view;
 mod cli;
 mod content_sort;
 mod csp_view;
+mod drive_grid;
 mod events_view;
 mod icons;
 mod ipc;

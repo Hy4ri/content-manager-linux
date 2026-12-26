@@ -53,13 +53,26 @@ pub fn mode_summary(mode: &Mode) -> String {
         Mode::Practice { minutes: 0 } => "Practice".into(),
         Mode::Practice { minutes } => format!("Practice · {minutes}m"),
         Mode::Hotlap => "Hotlap".into(),
+        Mode::TrackDay { minutes: 0, opponents, .. } => format!("Track Day · {opponents} AI"),
+        Mode::TrackDay { minutes, opponents, .. } => format!("Track Day · {minutes}m · {opponents} AI"),
         Mode::Race { laps, opponents, .. } => format!("Race · {laps}L · {opponents} AI"),
+        Mode::RaceWeekend { practice_minutes: 0, qualifying_minutes, laps, opponents, .. } => {
+            format!("Weekend · Q{qualifying_minutes}m · {laps}L · {opponents} AI")
+        }
+        Mode::RaceWeekend { practice_minutes, qualifying_minutes, laps, opponents, .. } => {
+            format!("Weekend · P{practice_minutes}/Q{qualifying_minutes}m · {laps}L · {opponents} AI")
+        }
+        Mode::Drift { .. } => "Drift".into(),
+        Mode::Drag { matches, .. } => format!("Drag · {matches} runs"),
     }
 }
 
-/// Formats seconds-since-midnight as `HH:MM`.
+/// Formats seconds-since-midnight as `HH:MM` (allowing `24:00` at the end of the 24h slider).
 pub fn time_summary(seconds: u32) -> String {
-    let h = (seconds / 3600) % 24;
+    if seconds >= 24 * 3600 {
+        return "24:00".into();
+    }
+    let h = seconds / 3600;
     let m = (seconds % 3600) / 60;
     format!("{h:02}:{m:02}")
 }

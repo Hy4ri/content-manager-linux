@@ -8,10 +8,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ac_core::content::{self, Car, TrackEntry, Weather};
+use ac_core::csp::{self, WeatherFxInfo};
 use ac_core::game_cfg::{self, GameConfig, Kind, Setting, Tab};
 use ac_core::health::{HealthReport, Severity};
 use ac_core::presets::{self, Preset};
-use ac_core::race::{self, Conditions, Mode, QuickDrive};
+use ac_core::race::{self, Conditions, DriftStart, Mode, Opponent, QuickDrive};
 use ac_core::settings::{PickerView, Settings};
 use ac_core::doctor::{self, CheckStatus, DoctorReport};
 use ac_core::{acd, install, launch, mods, paths, update};
@@ -163,20 +164,36 @@ enum DriveRow {
     Track,
     Mode,
     Minutes,
+    PracticeMinutes,
+    QualifyingMinutes,
     Laps,
+    DragMatches,
+    DriftStart,
     Opponents,
+    AiGrid,
     Ai,
+    AiAggression,
     Grid,
     Penalties,
-    Time,
-    Temp,
+    WeatherPlan,
     Weather,
+    Time,
+    TimeSpeed,
+    Temp,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PickerKind {
+pub(crate) enum PickerKind {
     Car,
     Track,
+    GridAdd,
+    GridReplace(usize),
+}
+
+impl PickerKind {
+    pub(crate) fn is_car(self) -> bool {
+        matches!(self, Self::Car | Self::GridAdd | Self::GridReplace(_))
+    }
 }
 
 const PICK_CARD_MIN_W: f32 = 200.;
@@ -268,8 +285,10 @@ const DRIVE_SESSION_W: f32 = 420.;
 /// Time-of-day slider: arrow/d-pad step and the snap used while dragging with the mouse.
 const TIME_STEP_PAD: u32 = 15 * 60;
 const TIME_STEP_DRAG: u32 = 5 * 60;
-/// Hour labels under the time slider; must span `race::TIME_MIN..=TIME_MAX` evenly.
+/// Hour labels under the time slider; must span `race::TIME_MIN..=TIME_MAX` (or 00:00..=24:00 for CSP) evenly.
 const TIME_TICKS: [&str; 6] = ["08:00", "10:00", "12:00", "14:00", "16:00", "18:00"];
+const TIME_TICKS_24H: [&str; 7] = ["00:00", "04:00", "08:00", "12:00", "16:00", "20:00", "24:00"];
+const TIME_MULTIPLIERS: &[f64] = &[0.0, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 60.0];
 /// Weather dropdown geometry, used to decide whether it opens below or above its button.
 const WEATHER_ROW_H: f32 = 34.;
 const WEATHER_MENU_PAD: f32 = 6.;
@@ -380,10 +399,54 @@ fn step_index(pos: Option<usize>, delta: isize, len: usize) -> usize {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ModeKind {
+pub(crate) enum ModeKind {
     Practice,
     Hotlap,
+    TrackDay,
     Race,
+    RaceWeekend,
+    Drift,
+    Drag,
+}
+
+impl ModeKind {
+    const ALL: [Self; 7] = [
+        Self::Practice,
+        Self::Hotlap,
+        Self::TrackDay,
+        Self::Race,
+        Self::RaceWeekend,
+        Self::Drift,
+        Self::Drag,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Practice => "Practice",
+            Self::Hotlap => "Hotlap",
+            Self::TrackDay => "Track Day",
+            Self::Race => "Race",
+            Self::RaceWeekend => "Weekend",
+            Self::Drift => "Drift",
+            Self::Drag => "Drag",
+        }
+    }
+
+    fn tagline(self) -> &'static str {
+        match self {
+            Self::Practice => "Open solo session",
+            Self::Hotlap => "Flying-start timed laps",
+            Self::TrackDay => "Open pit lane with AI traffic",
+            Self::Race => "Standing-start single race",
+            Self::RaceWeekend => "Practice, Qualifying & Race",
+            Self::Drift => "Score drift points",
+            Self::Drag => "Head-to-head strip runs",
+        }
+    }
+
+    pub(crate) fn has_ai(self) -> bool {
+        matches!(self, Self::TrackDay | Self::Race | Self::RaceWeekend | Self::Drag)
+    }
 }
 
 struct CarBrand {
@@ -396,6 +459,7 @@ pub(crate) struct Content {
     pub(crate) cars: Vec<Car>,
     pub(crate) tracks: Vec<TrackEntry>,
     weather: Vec<Weather>,
+    pub(crate) csp_wfx: WeatherFxInfo,
     car_search: Vec<String>,
     car_brands: Vec<CarBrand>,
     track_search: Vec<String>,
@@ -425,6 +489,7 @@ impl Content {
             car_brands,
             track_search: tracks.iter().map(|t| t.search_text()).collect(),
             weather: content::scan_weather(root),
+            csp_wfx: csp::detect_weather_fx(root),
             cars,
             tracks,
         }
@@ -451,7 +516,7 @@ pub struct CmApp {
     support_copied_gen: u64,
     settings: Settings,
     ac_root: Option<PathBuf>,
-    content: Arc<Content>,
+    pub(crate) content: Arc<Content>,
     loading: bool,
     page: Page,
     browser: Option<Entity<BrowserView>>,
@@ -467,7 +532,7 @@ pub struct CmApp {
     preset_confirm_delete: Option<String>,
 
     car: Option<usize>,
-    skin: usize,
+    pub(crate) skin: usize,
     track: Option<usize>,
     car_filter: Entity<TextInput>,
     track_filter: Entity<TextInput>,
@@ -481,14 +546,14 @@ pub struct CmApp {
     pad_mute_until: Option<std::time::Instant>,
     root_focus: FocusHandle,
     drive_focus: usize,
-    picker: Option<PickerKind>,
+    pub(crate) picker: Option<PickerKind>,
     picker_focus: usize,
     picker_scroll: UniformListScrollHandle,
     picker_viewport_w: f32,
     skin_strip: gpui::ScrollHandle,
     layout_strip: gpui::ScrollHandle,
     /// Last device that produced input; decides focus-ring visibility.
-    input_device: InputDevice,
+    pub(crate) input_device: InputDevice,
     /// Currently connected controller (if any); decides inline controller button badges and hints.
     connected_pad: Option<PadKind>,
     car_brand: Option<String>,
@@ -508,22 +573,43 @@ pub struct CmApp {
     last_car_grid: PickerView,
     last_track_grid: PickerView,
 
-    mode: ModeKind,
+    pub(crate) mode: ModeKind,
     practice_minutes: u32,
+    trackday_minutes: u32,
+    weekend_practice: u32,
+    weekend_qualifying: u32,
     laps: u32,
-    opponents: u32,
-    ai_level: u32,
-    start_position: u32,
+    drag_matches: u32,
+    drift_start: DriftStart,
+    pub(crate) opponents: u32,
+    pub(crate) ai_level: u32,
+    pub(crate) ai_aggression: u32,
+    pub(crate) start_position: u32,
+    pub(crate) custom_grid: bool,
+    pub(crate) custom_opponents: Vec<Opponent>,
+    pub(crate) grid_editor_open: bool,
+    pub(crate) grid_editor_focus: usize,
+    pub(crate) grid_editor_scroll: ScrollHandle,
     time_seconds: u32,
+    time_multiplier: f64,
     ambient: i32,
     weather_id: String,
+    /// Active WeatherFX controller ID (`Some("base")`, `Some("base-live")`, `Some("pure")`, ...) or `None` for classic AC presets.
+    weather_controller: Option<String>,
+    /// Selected CSP `ac.WeatherType` ID (0..=32) when using a WeatherFX static controller.
+    csp_weather_type: i32,
+    wfx_initialized: bool,
     penalties: bool,
     /// Weather dropdown on the Drive page: `Some(focused option)` while open.
-    weather_menu: Option<usize>,
+    pub(crate) weather_menu: Option<usize>,
     weather_scroll: ScrollHandle,
-    /// Last painted bounds of the weather button and the time slider rail (window coordinates),
-    /// so the dropdown can be placed and mouse x mapped to a time.
+    /// WeatherFX controller/plan dropdown on the Drive page: `Some(focused option)` while open.
+    pub(crate) wfx_ctrl_menu: Option<usize>,
+    wfx_ctrl_scroll: ScrollHandle,
+    /// Last painted bounds of the weather/plan buttons and time slider rail (window coordinates).
     weather_anchor: Rc<Cell<Bounds<Pixels>>>,
+    wfx_ctrl_anchor: Rc<Cell<Bounds<Pixels>>>,
+    drive_right_scroll: ScrollHandle,
     time_rail: Rc<Cell<Bounds<Pixels>>>,
     time_dragging: bool,
 
@@ -630,7 +716,20 @@ fn grow_input(input: Entity<TextInput>) -> gpui::Div {
 }
 
 fn fmt_time(seconds: u32) -> String {
+    if seconds >= 24 * 3600 {
+        return "24:00".into();
+    }
     format!("{:02}:{:02}", seconds / 3600, seconds % 3600 / 60)
+}
+
+fn fmt_time_mult(mult: f64) -> String {
+    if mult <= 0.0 {
+        "Static".into()
+    } else if (mult - mult.round()).abs() < 0.05 {
+        format!("{:.0}×", mult.round())
+    } else {
+        format!("{mult:.1}×")
+    }
 }
 
 impl CmApp {
@@ -678,28 +777,86 @@ impl CmApp {
         discord.set(Some(ac_core::discord::Presence::idle()));
 
         let last = settings.last_quick_drive.clone().unwrap_or_default();
-        let (mode, practice_minutes, laps, opponents, ai_level, start_position) = match last.mode {
-            Mode::Practice { minutes } => (ModeKind::Practice, minutes, 5, 7, 95, 8),
-            Mode::Hotlap => (ModeKind::Hotlap, 0, 5, 7, 95, 8),
+        let mut practice_minutes = 0u32;
+        let mut trackday_minutes = 0u32;
+        let mut weekend_practice = 15u32;
+        let mut weekend_qualifying = 15u32;
+        let mut laps = 5u32;
+        let mut drag_matches = 10u32;
+        let mut drift_start = DriftStart::Pit;
+        let mut opponents = 7u32;
+        let mut ai_level = 95u32;
+        let mut start_position = 8u32;
+        let mode = match last.mode {
+            Mode::Practice { minutes } => {
+                practice_minutes = minutes;
+                ModeKind::Practice
+            }
+            Mode::Hotlap => ModeKind::Hotlap,
+            Mode::TrackDay {
+                minutes,
+                opponents: o,
+                ai_level: ai,
+            } => {
+                trackday_minutes = minutes;
+                opponents = o.clamp(1, 40);
+                ai_level = ai.clamp(50, 100);
+                ModeKind::TrackDay
+            }
             Mode::Race {
-                laps,
-                opponents,
-                ai_level,
-                starting_position,
-            } => (
-                ModeKind::Race,
-                0,
-                laps,
-                opponents,
-                ai_level,
-                starting_position,
-            ),
+                laps: l,
+                opponents: o,
+                ai_level: ai,
+                starting_position: sp,
+            } => {
+                laps = l.clamp(1, 200);
+                opponents = o.clamp(1, 40);
+                ai_level = ai.clamp(50, 100);
+                start_position = sp.clamp(1, opponents + 1);
+                ModeKind::Race
+            }
+            Mode::RaceWeekend {
+                practice_minutes: pm,
+                qualifying_minutes: qm,
+                laps: l,
+                opponents: o,
+                ai_level: ai,
+            } => {
+                weekend_practice = pm.min(120);
+                weekend_qualifying = qm.clamp(5, 120);
+                laps = l.clamp(1, 200);
+                opponents = o.clamp(1, 40);
+                ai_level = ai.clamp(50, 100);
+                ModeKind::RaceWeekend
+            }
+            Mode::Drift { start } => {
+                drift_start = start;
+                ModeKind::Drift
+            }
+            Mode::Drag {
+                matches,
+                ai_level: ai,
+            } => {
+                drag_matches = matches.clamp(1, 50);
+                ai_level = ai.clamp(50, 100);
+                ModeKind::Drag
+            }
         };
         let c = if last.conditions.weather_id.is_empty() {
             Conditions::default()
         } else {
             last.conditions.clone()
         };
+        let custom_grid = last.custom_grid && !last.opponents.is_empty();
+        let custom_opponents = if custom_grid {
+            last.opponents.clone()
+        } else {
+            Vec::new()
+        };
+        let ai_aggression = last.ai_aggression.min(100);
+        let weather_controller = c.weather_controller.clone();
+        let csp_weather_type = c.csp_weather_type.unwrap_or(15);
+        let wfx_initialized = c.weather_controller.is_some() || c.csp_weather_type.is_some();
 
         let last_car_grid = if settings.car_picker_view.is_list() {
             PickerView::default()
@@ -780,17 +937,36 @@ impl CmApp {
             view_menu_focus: 0,
             mode,
             practice_minutes,
+            trackday_minutes,
+            weekend_practice,
+            weekend_qualifying,
             laps,
+            drag_matches,
+            drift_start,
             opponents,
             ai_level,
+            ai_aggression,
             start_position,
+            custom_grid,
+            custom_opponents,
+            grid_editor_open: false,
+            grid_editor_focus: 0,
+            grid_editor_scroll: ScrollHandle::new(),
             time_seconds: c.time_seconds,
+            time_multiplier: if c.time_multiplier >= 0.0 { c.time_multiplier } else { 1.0 },
             ambient: c.ambient_c as i32,
             weather_id: c.weather_id,
+            weather_controller,
+            csp_weather_type,
+            wfx_initialized,
             penalties: last.penalties || last.car_id.is_empty(),
             weather_menu: None,
             weather_scroll: ScrollHandle::new(),
+            wfx_ctrl_menu: None,
+            wfx_ctrl_scroll: ScrollHandle::new(),
             weather_anchor: Rc::default(),
+            wfx_ctrl_anchor: Rc::default(),
+            drive_right_scroll: ScrollHandle::new(),
             time_rail: Rc::default(),
             time_dragging: false,
             install: None,
@@ -1245,7 +1421,7 @@ impl CmApp {
 
     // ---------- state ----------
 
-    fn set_status(&mut self, text: impl Into<String>, error: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_status(&mut self, text: impl Into<String>, error: bool, cx: &mut Context<Self>) {
         self.status = Some((text.into(), error));
         cx.notify();
     }
@@ -1314,6 +1490,79 @@ impl CmApp {
         {
             self.weather_id = w.id.clone();
         }
+        // Reconcile CSP 24h time & WeatherFX controller availability after scanning AC root.
+        let (tmin, tmax) = self.time_bounds();
+        self.time_seconds = self.time_seconds.clamp(tmin, tmax);
+        let (amin, amax) = self.ambient_bounds();
+        self.ambient = self.ambient.clamp(amin, amax);
+        if c.csp_wfx.wfx_enabled {
+            let valid_ctrl = self
+                .weather_controller
+                .as_deref()
+                .is_some_and(|id| c.csp_wfx.controller(id).is_some());
+            if !valid_ctrl && (!self.wfx_initialized || self.weather_controller.is_some()) {
+                self.weather_controller = Some(c.csp_wfx.base_controller.clone());
+                if let Some(wt) = c
+                    .weather
+                    .iter()
+                    .find(|w| w.id == self.weather_id)
+                    .and_then(|w| w.weather_type)
+                {
+                    self.csp_weather_type = wt;
+                }
+            }
+            self.wfx_initialized = true;
+        }
+        // Drop custom opponents whose car is no longer installed.
+        if self.custom_grid {
+            self.custom_opponents
+                .retain(|o| c.cars.iter().any(|car| car.id == o.car_id));
+            if self.custom_opponents.is_empty() {
+                self.custom_grid = false;
+            }
+        }
+    }
+
+    fn time_bounds(&self) -> (u32, u32) {
+        if self.content.csp_wfx.conditions_24h {
+            (race::TIME_MIN_24H, race::TIME_MAX_24H)
+        } else {
+            (race::TIME_MIN, race::TIME_MAX)
+        }
+    }
+
+    fn ambient_bounds(&self) -> (i32, i32) {
+        if self.content.csp_wfx.extended_limits {
+            (-10, 50)
+        } else {
+            (0, 40)
+        }
+    }
+
+    fn active_wfx_controller(&self) -> Option<&csp::WeatherController> {
+        if !self.content.csp_wfx.wfx_enabled {
+            return None;
+        }
+        let id = self.weather_controller.as_deref()?;
+        self.content.csp_wfx.controller(id)
+    }
+
+    fn active_weather_temp_coeff(&self) -> f64 {
+        if let Some(ctrl) = self.active_wfx_controller() {
+            let wtype = if ctrl.follows_weather {
+                self.csp_weather_type
+            } else {
+                15
+            };
+            content::best_weather_preset(&self.content.weather, wtype).1
+        } else {
+            self.content
+                .weather
+                .iter()
+                .find(|w| w.id == self.weather_id)
+                .map(|w| w.temp_coeff)
+                .unwrap_or(1.0)
+        }
     }
 
     fn refilter(&mut self, cx: &mut Context<Self>) {
@@ -1367,11 +1616,11 @@ impl CmApp {
         cx.notify();
     }
 
-    fn selected_car(&self) -> Option<&Car> {
+    pub(crate) fn selected_car(&self) -> Option<&Car> {
         self.car.and_then(|i| self.content.cars.get(i))
     }
 
-    fn selected_track(&self) -> Option<&TrackEntry> {
+    pub(crate) fn selected_track(&self) -> Option<&TrackEntry> {
         self.track.and_then(|i| self.content.tracks.get(i))
     }
 
@@ -1383,18 +1632,57 @@ impl CmApp {
             .get(self.skin)
             .map(|s| s.id.clone())
             .unwrap_or_default();
+        let eff_opponents = self.effective_opponent_count();
         let mode = match self.mode {
             ModeKind::Practice => Mode::Practice {
                 minutes: self.practice_minutes,
             },
             ModeKind::Hotlap => Mode::Hotlap,
+            ModeKind::TrackDay => Mode::TrackDay {
+                minutes: self.trackday_minutes,
+                opponents: eff_opponents,
+                ai_level: self.ai_level,
+            },
             ModeKind::Race => Mode::Race {
                 laps: self.laps,
-                opponents: self.opponents,
+                opponents: eff_opponents,
                 ai_level: self.ai_level,
-                starting_position: self.start_position,
+                starting_position: self.start_position.clamp(1, eff_opponents + 1),
+            },
+            ModeKind::RaceWeekend => Mode::RaceWeekend {
+                practice_minutes: self.weekend_practice,
+                qualifying_minutes: self.weekend_qualifying,
+                laps: self.laps,
+                opponents: eff_opponents,
+                ai_level: self.ai_level,
+            },
+            ModeKind::Drift => Mode::Drift {
+                start: self.drift_start,
+            },
+            ModeKind::Drag => Mode::Drag {
+                matches: self.drag_matches,
+                ai_level: self.ai_level,
             },
         };
+        let (weather_id, temp_coeff, weather_controller, csp_weather_type) =
+            if let Some(ctrl) = self.active_wfx_controller() {
+                let wtype = if ctrl.follows_weather {
+                    self.csp_weather_type
+                } else {
+                    15
+                };
+                let (preset_id, coeff) = content::best_weather_preset(&self.content.weather, wtype);
+                (preset_id, coeff, Some(ctrl.id.clone()), Some(wtype))
+            } else {
+                let coeff = self
+                    .content
+                    .weather
+                    .iter()
+                    .find(|w| w.id == self.weather_id)
+                    .map(|w| w.temp_coeff)
+                    .unwrap_or(1.0);
+                (self.weather_id.clone(), coeff, None, None)
+            };
         let mut q = QuickDrive {
             car_id: car.id.clone(),
             skin_id: skin_id.clone(),
@@ -1406,17 +1694,36 @@ impl CmApp {
             conditions: Conditions {
                 time_seconds: self.time_seconds,
                 ambient_c: self.ambient as f64,
-                weather_id: self.weather_id.clone(),
-                time_multiplier: 1.0,
+                weather_id,
+                time_multiplier: self.time_multiplier,
+                weather_temp_coeff: temp_coeff,
+                csp_24h: self.content.csp_wfx.conditions_24h,
+                weather_controller,
+                csp_weather_type,
             },
             penalties: self.penalties,
             fixed_setup: false,
             use_mph: false,
+            ai_aggression: self.ai_aggression,
+            custom_grid: self.custom_grid && !self.custom_opponents.is_empty(),
             opponents: Vec::new(),
         };
-        if self.mode == ModeKind::Race {
-            let skins: Vec<String> = car.skins.iter().map(|s| s.id.clone()).collect();
-            q.opponents = race::pick_opponents(&car.id, &skin_id, &skins, self.opponents);
+        if self.mode.has_ai() {
+            if self.custom_grid && !self.custom_opponents.is_empty() {
+                let mut list = self.custom_opponents.clone();
+                if self.mode == ModeKind::Drag {
+                    list.truncate(1);
+                }
+                q.opponents = list;
+            } else {
+                let count = if self.mode == ModeKind::Drag {
+                    1
+                } else {
+                    self.opponents
+                };
+                let skins: Vec<String> = car.skins.iter().map(|s| s.id.clone()).collect();
+                q.opponents = race::pick_opponents(&car.id, &skin_id, &skins, count);
+            }
         }
         Some(q)
     }
@@ -1434,15 +1741,22 @@ impl CmApp {
         let (Some(root), Some(q)) = (self.ac_root.clone(), self.quick_drive(cx)) else {
             return self.set_status("Pick a car and a track first.", true, cx);
         };
-        if self.mode == ModeKind::Race
-            && let Some(t) = self.selected_track().and_then(|t| t.layout.pitboxes)
-            && self.opponents + 1 > t
-        {
-            return self.set_status(
-                format!("This track has only {t} pit boxes; lower the opponent count."),
-                true,
-                cx,
-            );
+        if self.mode.has_ai() {
+            if q.opponents.is_empty() {
+                return self.set_status("Add at least one AI opponent or switch back to Auto grid.", true, cx);
+            }
+            if let Some(t) = self.selected_track().and_then(|t| t.layout.pitboxes)
+                && q.opponents.len() as u32 + 1 > t
+            {
+                return self.set_status(
+                    format!(
+                        "This track has only {t} pit boxes; lower the opponent count (currently {} AI + you).",
+                        q.opponents.len()
+                    ),
+                    true,
+                    cx,
+                );
+            }
         }
         self.settings.last_quick_drive = Some(q.clone());
         if let Err(e) = self.settings.save() {
@@ -1466,11 +1780,7 @@ impl CmApp {
                 if let Some(replays) = &self.replays_view { replays.update(cx, |view, cx| view.set_running(true, cx)); }
                 let car_name = self.selected_car().map(|c| c.name.as_str()).unwrap_or(&q.car_id);
                 let track_name = self.selected_track().map(|t| t.layout.name.as_str()).unwrap_or(&q.track_id);
-                let mode_name = match self.mode {
-                    ModeKind::Practice => "Practice",
-                    ModeKind::Hotlap => "Hotlap",
-                    ModeKind::Race => "Race",
-                };
+                let mode_name = self.mode.label();
                 self.discord.set(Some(ac_core::discord::Presence::playing(
                     car_name.to_owned(),
                     format!("{track_name} · {mode_name}"),
@@ -3053,18 +3363,70 @@ impl CmApp {
             Mode::Hotlap => {
                 self.mode = ModeKind::Hotlap;
             }
+            Mode::TrackDay { minutes, opponents, ai_level } => {
+                self.mode = ModeKind::TrackDay;
+                self.trackday_minutes = minutes;
+                self.opponents = opponents.clamp(1, 40);
+                self.ai_level = ai_level.clamp(50, 100);
+            }
             Mode::Race { laps, opponents, ai_level, starting_position } => {
                 self.mode = ModeKind::Race;
-                self.laps = laps;
-                self.opponents = opponents;
-                self.ai_level = ai_level;
-                self.start_position = starting_position;
+                self.laps = laps.clamp(1, 200);
+                self.opponents = opponents.clamp(1, 40);
+                self.ai_level = ai_level.clamp(50, 100);
+                self.start_position = starting_position.clamp(1, self.opponents + 1);
+            }
+            Mode::RaceWeekend { practice_minutes, qualifying_minutes, laps, opponents, ai_level } => {
+                self.mode = ModeKind::RaceWeekend;
+                self.weekend_practice = practice_minutes.min(120);
+                self.weekend_qualifying = qualifying_minutes.clamp(5, 120);
+                self.laps = laps.clamp(1, 200);
+                self.opponents = opponents.clamp(1, 40);
+                self.ai_level = ai_level.clamp(50, 100);
+            }
+            Mode::Drift { start } => {
+                self.mode = ModeKind::Drift;
+                self.drift_start = start;
+            }
+            Mode::Drag { matches, ai_level } => {
+                self.mode = ModeKind::Drag;
+                self.drag_matches = matches.clamp(1, 50);
+                self.ai_level = ai_level.clamp(50, 100);
             }
         }
-        self.time_seconds = q.conditions.time_seconds;
-        self.ambient = q.conditions.ambient_c.round() as i32;
+        self.ai_aggression = q.ai_aggression.min(100);
+        if q.custom_grid && !q.opponents.is_empty() {
+            let valid: Vec<Opponent> = q
+                .opponents
+                .into_iter()
+                .filter(|o| c.cars.iter().any(|car| car.id == o.car_id))
+                .collect();
+            self.custom_grid = !valid.is_empty();
+            self.custom_opponents = valid;
+        } else {
+            self.custom_grid = false;
+            self.custom_opponents.clear();
+        }
+        let (tmin, tmax) = self.time_bounds();
+        self.time_seconds = q.conditions.time_seconds.clamp(tmin, tmax);
+        self.time_multiplier = if q.conditions.time_multiplier >= 0.0 {
+            q.conditions.time_multiplier
+        } else {
+            1.0
+        };
+        let (amin, amax) = self.ambient_bounds();
+        self.ambient = (q.conditions.ambient_c.round() as i32).clamp(amin, amax);
         if c.weather.iter().any(|w| w.id == q.conditions.weather_id) {
             self.weather_id = q.conditions.weather_id;
+        }
+        if c.csp_wfx.wfx_enabled {
+            self.weather_controller = q
+                .conditions
+                .weather_controller
+                .filter(|id| c.csp_wfx.controller(id).is_some());
+            if let Some(wt) = q.conditions.csp_weather_type {
+                self.csp_weather_type = wt;
+            }
         }
         self.penalties = q.penalties;
         if go_drive && self.page != Page::QuickDrive {
@@ -3169,12 +3531,34 @@ impl CmApp {
                         .find(|t| t.track_id == q.track_id && t.layout.layout_id == q.layout_id)
                         .map(|t| t.layout.name.clone())
                         .unwrap_or_else(|| q.track_id.clone());
+                    let weather_text = if let Some(ctrl_id) = q.conditions.weather_controller.as_deref() {
+                        if let Some(ctrl) = self.content.csp_wfx.controller(ctrl_id) {
+                            if ctrl.follows_weather {
+                                format!(
+                                    "{} ({})",
+                                    csp::csp_weather_label(q.conditions.csp_weather_type.unwrap_or(15)),
+                                    ctrl.name
+                                )
+                            } else {
+                                ctrl.name.clone()
+                            }
+                        } else {
+                            q.conditions.weather_id.clone()
+                        }
+                    } else {
+                        self.content
+                            .weather
+                            .iter()
+                            .find(|w| w.id == q.conditions.weather_id)
+                            .map(|w| w.name.clone())
+                            .unwrap_or_else(|| q.conditions.weather_id.clone())
+                    };
                     let meta = format!(
                         "{} · {} · {:.0}°C · {}",
                         presets::mode_summary(&q.mode),
                         presets::time_summary(q.conditions.time_seconds),
                         q.conditions.ambient_c,
-                        q.conditions.weather_id
+                        weather_text
                     );
                     let id_load = p.id.clone();
                     let id_del = p.id.clone();
@@ -3359,7 +3743,7 @@ impl CmApp {
         self.layout_strip.scroll_to_item(next);
     }
 
-    fn glyph_device(&self) -> InputDevice {
+    pub(crate) fn glyph_device(&self) -> InputDevice {
         self.input_device.glyph_device(self.connected_pad)
     }
 
@@ -3426,6 +3810,11 @@ impl CmApp {
         }
         if self.picker.is_some() {
             self.picker_press(name, window, cx);
+            cx.notify();
+            return;
+        }
+        if self.grid_editor_open {
+            self.grid_press(name, window, cx);
             cx.notify();
             return;
         }
@@ -4001,9 +4390,9 @@ impl CmApp {
                         .child("Web pages use mouse & keyboard"),
                 );
             }
-            Page::QuickDrive if self.weather_menu.is_some() => {
+            Page::QuickDrive if self.weather_menu.is_some() || self.wfx_ctrl_menu.is_some() => {
                 hints.push(hint(&format!("{} ↕", dev.label(NavAction::Up)), "Move"));
-                hints.push(h(NavAction::Confirm, "Select weather"));
+                hints.push(h(NavAction::Confirm, "Select"));
                 hints.push(h(NavAction::Back, "Close"));
             }
             Page::QuickDrive => {
@@ -4012,15 +4401,19 @@ impl CmApp {
                 let change = match row {
                     DriveRow::Time => "Move / ±15 min",
                     DriveRow::Car => "Move / skin",
-                    DriveRow::Track => "Move",
+                    DriveRow::Track | DriveRow::AiGrid => "Move",
                     _ => "Move / change",
                 };
                 hints.push(hint(&format!("{} ↕↔", dev.label(NavAction::Up)), change));
                 match row {
                     DriveRow::Car => hints.push(h(NavAction::Confirm, "Change car")),
                     DriveRow::Track => hints.push(h(NavAction::Confirm, "Change track")),
+                    DriveRow::AiGrid => hints.push(h(NavAction::Confirm, "Edit AI grid")),
+                    DriveRow::WeatherPlan => hints.push(h(NavAction::Confirm, "Choose plan")),
                     DriveRow::Weather => hints.push(h(NavAction::Confirm, "Choose weather")),
-                    DriveRow::Mode | DriveRow::Penalties => hints.push(h(NavAction::Confirm, "Toggle")),
+                    DriveRow::Mode | DriveRow::Penalties | DriveRow::DriftStart => {
+                        hints.push(h(NavAction::Confirm, "Toggle"))
+                    }
                     _ => {}
                 }
                 hints.push(h(NavAction::Secondary, "Next skin"));
@@ -4344,16 +4737,61 @@ impl CmApp {
     }
 
     fn open_weather_menu(&mut self) {
-        let at = self.content.weather.iter().position(|w| w.id == self.weather_id).unwrap_or(0);
-        if !self.content.weather.is_empty() {
-            self.weather_menu = Some(at);
-            self.weather_scroll.scroll_to_item(at);
+        self.wfx_ctrl_menu = None;
+        if let Some(ctrl) = self.active_wfx_controller() {
+            if !ctrl.follows_weather {
+                return;
+            }
+            let types = self.content.csp_wfx.weather_types();
+            let at = types
+                .iter()
+                .position(|t| t.id == self.csp_weather_type)
+                .unwrap_or(0);
+            if !types.is_empty() {
+                self.weather_menu = Some(at);
+                self.weather_scroll.scroll_to_item(at);
+            }
+        } else {
+            let at = self
+                .content
+                .weather
+                .iter()
+                .position(|w| w.id == self.weather_id)
+                .unwrap_or(0);
+            if !self.content.weather.is_empty() {
+                self.weather_menu = Some(at);
+                self.weather_scroll.scroll_to_item(at);
+            }
         }
     }
 
     fn focus_weather_option(&mut self, at: usize) {
         self.weather_menu = Some(at);
         self.weather_scroll.scroll_to_item(at);
+    }
+
+    fn open_wfx_ctrl_menu(&mut self) {
+        if !self.content.csp_wfx.wfx_enabled {
+            return;
+        }
+        self.weather_menu = None;
+        let at = match self.weather_controller.as_deref() {
+            Some(id) => self
+                .content
+                .csp_wfx
+                .controllers
+                .iter()
+                .position(|c| c.id == id)
+                .unwrap_or(self.content.csp_wfx.controllers.len()),
+            None => self.content.csp_wfx.controllers.len(),
+        };
+        self.wfx_ctrl_menu = Some(at);
+        self.wfx_ctrl_scroll.scroll_to_item(at);
+    }
+
+    fn focus_wfx_ctrl_option(&mut self, at: usize) {
+        self.wfx_ctrl_menu = Some(at);
+        self.wfx_ctrl_scroll.scroll_to_item(at);
     }
 
     /// Maps a window x coordinate on the time rail to a time of day, snapped to `TIME_STEP_DRAG`.
@@ -4363,9 +4801,10 @@ impl CmApp {
         if w <= 0. {
             return;
         }
+        let (tmin, tmax) = self.time_bounds();
         let f = (f32::from(x - rail.origin.x) / w).clamp(0., 1.);
-        let raw = race::TIME_MIN as f32 + f * (race::TIME_MAX - race::TIME_MIN) as f32;
-        let snapped = ((raw / TIME_STEP_DRAG as f32).round() as u32 * TIME_STEP_DRAG).clamp(race::TIME_MIN, race::TIME_MAX);
+        let raw = tmin as f32 + f * (tmax - tmin) as f32;
+        let snapped = ((raw / TIME_STEP_DRAG as f32).round() as u32 * TIME_STEP_DRAG).clamp(tmin, tmax);
         if snapped != self.time_seconds {
             self.time_seconds = snapped;
             cx.notify();
@@ -4384,9 +4823,35 @@ impl CmApp {
         match self.mode {
             ModeKind::Practice => rows.push(Minutes),
             ModeKind::Hotlap => {}
-            ModeKind::Race => rows.extend([Laps, Opponents, Ai, Grid]),
+            ModeKind::TrackDay => {
+                rows.push(Minutes);
+                if !self.custom_grid {
+                    rows.push(Opponents);
+                }
+                rows.extend([AiGrid, Ai, AiAggression]);
+            }
+            ModeKind::Race => {
+                rows.push(Laps);
+                if !self.custom_grid {
+                    rows.push(Opponents);
+                }
+                rows.extend([AiGrid, Ai, AiAggression, Grid]);
+            }
+            ModeKind::RaceWeekend => {
+                rows.extend([PracticeMinutes, QualifyingMinutes, Laps]);
+                if !self.custom_grid {
+                    rows.push(Opponents);
+                }
+                rows.extend([AiGrid, Ai, AiAggression]);
+            }
+            ModeKind::Drift => rows.push(DriftStart),
+            ModeKind::Drag => rows.extend([DragMatches, AiGrid, Ai, AiAggression]),
         }
-        rows.extend([Penalties, Weather, Time, Temp]);
+        rows.push(Penalties);
+        if self.content.csp_wfx.wfx_enabled {
+            rows.push(WeatherPlan);
+        }
+        rows.extend([Weather, Time, TimeSpeed, Temp]);
         rows
     }
 
@@ -4399,33 +4864,124 @@ impl CmApp {
                     self.skin = (self.skin as i32 + dir).rem_euclid(n as i32) as usize;
                 }
             }
-            DriveRow::Track => {}
+            DriveRow::Track | DriveRow::AiGrid => {}
             DriveRow::Mode => {
-                let all = [ModeKind::Practice, ModeKind::Hotlap, ModeKind::Race];
+                let all = ModeKind::ALL;
                 let at = all.iter().position(|m| *m == self.mode).unwrap_or(0) as i32;
-                self.mode = all[(at + dir).rem_euclid(3) as usize];
+                self.mode = all[(at + dir).rem_euclid(all.len() as i32) as usize];
             }
-            DriveRow::Minutes => self.practice_minutes = (self.practice_minutes as i32 + dir * 5).clamp(0, 240) as u32,
+            DriveRow::Minutes => match self.mode {
+                ModeKind::TrackDay => {
+                    self.trackday_minutes = (self.trackday_minutes as i32 + dir * 5).clamp(0, 240) as u32;
+                }
+                _ => {
+                    self.practice_minutes = (self.practice_minutes as i32 + dir * 5).clamp(0, 240) as u32;
+                }
+            },
+            DriveRow::PracticeMinutes => {
+                self.weekend_practice = (self.weekend_practice as i32 + dir * 5).clamp(0, 120) as u32;
+            }
+            DriveRow::QualifyingMinutes => {
+                self.weekend_qualifying = (self.weekend_qualifying as i32 + dir * 5).clamp(5, 120) as u32;
+            }
             DriveRow::Laps => self.laps = (self.laps as i32 + dir).clamp(1, 200) as u32,
+            DriveRow::DragMatches => {
+                self.drag_matches = (self.drag_matches as i32 + dir).clamp(1, 50) as u32;
+            }
+            DriveRow::DriftStart => {
+                self.drift_start = match self.drift_start {
+                    DriftStart::Pit => DriftStart::Start,
+                    DriftStart::Start => DriftStart::Pit,
+                };
+            }
             DriveRow::Opponents => {
                 self.opponents = (self.opponents as i32 + dir).clamp(1, 40) as u32;
                 self.start_position = self.start_position.min(self.opponents + 1);
             }
-            DriveRow::Ai => self.ai_level = (self.ai_level as i32 + dir).clamp(70, 100) as u32,
-            DriveRow::Grid => self.start_position = (self.start_position as i32 + dir).clamp(1, self.opponents as i32 + 1) as u32,
+            DriveRow::Ai => self.ai_level = (self.ai_level as i32 + dir).clamp(50, 100) as u32,
+            DriveRow::AiAggression => {
+                self.ai_aggression = (self.ai_aggression as i32 + dir * 5).clamp(0, 100) as u32;
+            }
+            DriveRow::Grid => {
+                let max_pos = self.effective_opponent_count() as i32 + 1;
+                self.start_position = (self.start_position as i32 + dir).clamp(1, max_pos) as u32;
+            }
             DriveRow::Penalties => self.penalties = !self.penalties,
+            DriveRow::WeatherPlan => {
+                if self.content.csp_wfx.wfx_enabled {
+                    let count = self.content.csp_wfx.controllers.len() + 1;
+                    let cur = match self.weather_controller.as_deref() {
+                        Some(id) => self
+                            .content
+                            .csp_wfx
+                            .controllers
+                            .iter()
+                            .position(|c| c.id == id)
+                            .unwrap_or(self.content.csp_wfx.controllers.len()),
+                        None => self.content.csp_wfx.controllers.len(),
+                    } as i32;
+                    let next = (cur + dir).rem_euclid(count as i32) as usize;
+                    self.weather_controller = self
+                        .content
+                        .csp_wfx
+                        .controllers
+                        .get(next)
+                        .map(|c| c.id.clone());
+                }
+            }
             DriveRow::Time => {
+                let (tmin, tmax) = self.time_bounds();
                 // Step to the next/previous whole quarter hour, so a dragged 14:05 goes to 14:15 / 14:00.
                 let (t, s) = (self.time_seconds, TIME_STEP_PAD);
-                let next = if dir > 0 { (t / s + 1) * s } else { t.div_ceil(s).saturating_sub(1) * s };
-                self.time_seconds = next.clamp(race::TIME_MIN, race::TIME_MAX);
+                let next = if dir > 0 {
+                    (t / s + 1) * s
+                } else {
+                    t.div_ceil(s).saturating_sub(1) * s
+                };
+                self.time_seconds = next.clamp(tmin, tmax);
             }
-            DriveRow::Temp => self.ambient = (self.ambient + dir).clamp(0, 40),
+            DriveRow::TimeSpeed => {
+                let at = TIME_MULTIPLIERS
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| {
+                        ((*a - self.time_multiplier).abs())
+                            .total_cmp(&((*b - self.time_multiplier).abs()))
+                    })
+                    .map(|(i, _)| i)
+                    .unwrap_or(2) as i32;
+                let next = (at + dir).clamp(0, TIME_MULTIPLIERS.len() as i32 - 1) as usize;
+                self.time_multiplier = TIME_MULTIPLIERS[next];
+            }
+            DriveRow::Temp => {
+                let (lo, hi) = self.ambient_bounds();
+                self.ambient = (self.ambient + dir).clamp(lo, hi);
+            }
             DriveRow::Weather => {
-                let n = self.content.weather.len();
-                if n > 0 {
-                    let at = self.content.weather.iter().position(|w| w.id == self.weather_id).unwrap_or(0) as i32;
-                    self.weather_id = self.content.weather[(at + dir).rem_euclid(n as i32) as usize].id.clone();
+                if let Some(ctrl) = self.active_wfx_controller() {
+                    if ctrl.follows_weather {
+                        let types = self.content.csp_wfx.weather_types();
+                        if !types.is_empty() {
+                            let at = types
+                                .iter()
+                                .position(|t| t.id == self.csp_weather_type)
+                                .unwrap_or(0) as i32;
+                            self.csp_weather_type =
+                                types[(at + dir).rem_euclid(types.len() as i32) as usize].id;
+                        }
+                    }
+                } else {
+                    let n = self.content.weather.len();
+                    if n > 0 {
+                        let at = self
+                            .content
+                            .weather
+                            .iter()
+                            .position(|w| w.id == self.weather_id)
+                            .unwrap_or(0) as i32;
+                        self.weather_id =
+                            self.content.weather[(at + dir).rem_euclid(n as i32) as usize].id.clone();
+                    }
                 }
             }
         }
@@ -4437,13 +4993,46 @@ impl CmApp {
         let Some(action) = crate::nav::from_pad(name) else {
             return;
         };
+        if let Some(at) = self.wfx_ctrl_menu {
+            let n = self.content.csp_wfx.controllers.len() + 1;
+            match action {
+                NavAction::Up if at > 0 => self.focus_wfx_ctrl_option(at - 1),
+                NavAction::Down if at + 1 < n => self.focus_wfx_ctrl_option(at + 1),
+                NavAction::Confirm => {
+                    self.weather_controller = self
+                        .content
+                        .csp_wfx
+                        .controllers
+                        .get(at)
+                        .map(|c| c.id.clone());
+                    self.wfx_ctrl_menu = None;
+                }
+                NavAction::Back => self.wfx_ctrl_menu = None,
+                NavAction::Primary => {
+                    self.wfx_ctrl_menu = None;
+                    self.start_game(cx);
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
         if let Some(at) = self.weather_menu {
-            let n = self.content.weather.len();
+            let is_wfx = self.active_wfx_controller().is_some_and(|c| c.follows_weather);
+            let n = if is_wfx {
+                self.content.csp_wfx.weather_types().len()
+            } else {
+                self.content.weather.len()
+            };
             match action {
                 NavAction::Up if at > 0 => self.focus_weather_option(at - 1),
                 NavAction::Down if at + 1 < n => self.focus_weather_option(at + 1),
                 NavAction::Confirm => {
-                    if let Some(w) = self.content.weather.get(at) {
+                    if is_wfx {
+                        if let Some(wt) = self.content.csp_wfx.weather_types().get(at) {
+                            self.csp_weather_type = wt.id;
+                        }
+                    } else if let Some(w) = self.content.weather.get(at) {
                         self.weather_id = w.id.clone();
                     }
                     self.weather_menu = None;
@@ -4462,8 +5051,34 @@ impl CmApp {
         let at = self.drive_focus.min(rows.len() - 1);
         let row = rows[at];
         match action {
-            NavAction::Up => self.drive_focus = at.saturating_sub(1),
-            NavAction::Down => self.drive_focus = (at + 1).min(rows.len() - 1),
+            NavAction::Up => {
+                self.drive_focus = at.saturating_sub(1);
+                let in_cond = matches!(
+                    rows.get(self.drive_focus),
+                    Some(
+                        DriveRow::WeatherPlan
+                            | DriveRow::Weather
+                            | DriveRow::Time
+                            | DriveRow::TimeSpeed
+                            | DriveRow::Temp
+                    )
+                );
+                self.drive_right_scroll.scroll_to_item(usize::from(in_cond));
+            }
+            NavAction::Down => {
+                self.drive_focus = (at + 1).min(rows.len() - 1);
+                let in_cond = matches!(
+                    rows.get(self.drive_focus),
+                    Some(
+                        DriveRow::WeatherPlan
+                            | DriveRow::Weather
+                            | DriveRow::Time
+                            | DriveRow::TimeSpeed
+                            | DriveRow::Temp
+                    )
+                );
+                self.drive_right_scroll.scroll_to_item(usize::from(in_cond));
+            }
             NavAction::Left => self.drive_adjust(row, -1, cx),
             NavAction::Right => self.drive_adjust(row, 1, cx),
             NavAction::Confirm => match row {
@@ -4481,7 +5096,11 @@ impl CmApp {
                     }
                     self.open_picker(PickerKind::Track, window);
                 }
-                DriveRow::Mode | DriveRow::Penalties => self.drive_adjust(row, 1, cx),
+                DriveRow::AiGrid => self.open_grid_editor(cx),
+                DriveRow::Mode | DriveRow::Penalties | DriveRow::DriftStart => {
+                    self.drive_adjust(row, 1, cx)
+                }
+                DriveRow::WeatherPlan => self.open_wfx_ctrl_menu(),
                 DriveRow::Weather => self.open_weather_menu(),
                 _ => {}
             },
@@ -4509,7 +5128,7 @@ impl CmApp {
         picker_layout(self.picker_viewport_w, self.active_picker_view())
     }
 
-    fn open_picker(&mut self, kind: PickerKind, window: &Window) {
+    pub(crate) fn open_picker(&mut self, kind: PickerKind, window: &Window) {
         self.picker_viewport_w = f32::from(window.viewport_size().width);
         self.picker = Some(kind);
         self.sort_menu_open = false;
@@ -4517,7 +5136,15 @@ impl CmApp {
         self.view_menu_open = false;
         self.view_menu_focus = 0;
         let cols = self.active_picker_layout().cols.max(1);
-        let current = if kind == PickerKind::Car { self.car } else { self.track };
+        let current = match kind {
+            PickerKind::Car => self.car,
+            PickerKind::Track => self.track,
+            PickerKind::GridAdd => self.car,
+            PickerKind::GridReplace(slot) => self
+                .custom_opponents
+                .get(slot)
+                .and_then(|o| self.content.cars.iter().position(|c| c.id == o.car_id)),
+        };
         let view = self.picker_view();
         self.picker_focus = current.and_then(|c| view.iter().position(|&i| i == c)).unwrap_or(0);
         self.picker_scroll.scroll_to_item(self.picker_focus / cols, ScrollStrategy::Center);
@@ -4530,6 +5157,8 @@ impl CmApp {
                 self.skin = 0;
             }
             PickerKind::Track => self.track = Some(ix),
+            PickerKind::GridAdd => self.grid_add_car(ix, cx),
+            PickerKind::GridReplace(slot) => self.grid_replace_car(slot, ix, cx),
         }
         self.picker = None;
         self.sort_menu_open = false;
@@ -4544,7 +5173,7 @@ impl CmApp {
         } else {
             self.sort_menu_open = true;
             self.sort_menu_focus = match self.picker {
-                Some(PickerKind::Car) => CarSort::ALL
+                Some(k) if k.is_car() => CarSort::ALL
                     .iter()
                     .position(|s| *s == self.car_sort)
                     .unwrap_or(0),
@@ -4552,7 +5181,7 @@ impl CmApp {
                     .iter()
                     .position(|s| *s == self.track_sort)
                     .unwrap_or(0),
-                None => 0,
+                _ => 0,
             };
         }
         cx.notify();
@@ -4571,7 +5200,7 @@ impl CmApp {
 
     fn set_picker_view(&mut self, view: PickerView, cx: &mut Context<Self>) {
         match self.picker {
-            Some(PickerKind::Car) => {
+            Some(k) if k.is_car() => {
                 self.settings.car_picker_view = view;
                 if !view.is_list() {
                     self.last_car_grid = view;
@@ -4583,7 +5212,7 @@ impl CmApp {
                     self.last_track_grid = view;
                 }
             }
-            None => return,
+            _ => return,
         }
         if let Err(e) = self.settings.save() {
             self.set_status(format!("Couldn't save settings: {e:#}"), true, cx);
@@ -4610,9 +5239,9 @@ impl CmApp {
 
     fn set_picker_sort_desc(&mut self, desc: bool, cx: &mut Context<Self>) {
         match self.picker {
-            Some(PickerKind::Car) => self.car_sort_desc = desc,
+            Some(k) if k.is_car() => self.car_sort_desc = desc,
             Some(PickerKind::Track) => self.track_sort_desc = desc,
-            None => return,
+            _ => return,
         }
         self.picker_focus = 0;
         self.picker_scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -4684,7 +5313,7 @@ impl CmApp {
         }
         let kind = self.picker.unwrap_or(PickerKind::Car);
         if self.view_menu_open {
-            let last_grid = if kind == PickerKind::Car {
+            let last_grid = if kind.is_car() {
                 self.last_car_grid
             } else {
                 self.last_track_grid
@@ -4741,7 +5370,7 @@ impl CmApp {
                         self.view_menu_open = false;
                     } else {
                         self.view_menu_open = false;
-                        let input = if kind == PickerKind::Car {
+                        let input = if kind.is_car() {
                             self.car_filter.clone()
                         } else {
                             self.track_filter.clone()
@@ -4755,14 +5384,14 @@ impl CmApp {
             return;
         }
         if self.sort_menu_open {
-            let option_count = if kind == PickerKind::Car {
+            let option_count = if kind.is_car() {
                 CarSort::ALL.len()
             } else {
                 TrackSort::ALL.len()
             };
             let asc_ix = option_count;
             let desc_ix = option_count + 1;
-            let desc = if kind == PickerKind::Car {
+            let desc = if kind.is_car() {
                 self.car_sort_desc
             } else {
                 self.track_sort_desc
@@ -4791,9 +5420,10 @@ impl CmApp {
                 }
                 Some(NavAction::Confirm) => {
                     if self.sort_menu_focus < option_count {
-                        match kind {
-                            PickerKind::Car => self.set_car_sort(CarSort::ALL[self.sort_menu_focus], cx),
-                            PickerKind::Track => self.set_track_sort(TrackSort::ALL[self.sort_menu_focus], cx),
+                        if kind.is_car() {
+                            self.set_car_sort(CarSort::ALL[self.sort_menu_focus], cx);
+                        } else {
+                            self.set_track_sort(TrackSort::ALL[self.sort_menu_focus], cx);
                         }
                     } else if self.sort_menu_focus == asc_ix {
                         self.set_picker_sort_desc(false, cx);
@@ -4808,7 +5438,7 @@ impl CmApp {
                         self.toggle_view_menu(cx);
                     } else {
                         self.sort_menu_open = false;
-                        let input = if kind == PickerKind::Car {
+                        let input = if kind.is_car() {
                             self.car_filter.clone()
                         } else {
                             self.track_filter.clone()
@@ -4845,7 +5475,7 @@ impl CmApp {
                 if matches!(self.input_device, InputDevice::Xbox | InputDevice::PlayStation) {
                     self.toggle_view_menu(cx);
                 } else {
-                    let input = if kind == PickerKind::Car { self.car_filter.clone() } else { self.track_filter.clone() };
+                    let input = if kind.is_car() { self.car_filter.clone() } else { self.track_filter.clone() };
                     let h = input.read(cx).focus_handle(cx);
                     window.focus(&h, cx);
                 }
@@ -4862,7 +5492,7 @@ impl CmApp {
                 self.picker_focus = (at + page).min(len - 1);
                 self.picker_scroll.scroll_to_item(self.picker_focus / cols, ScrollStrategy::Center);
             }
-            Some(NavAction::SubPrev | NavAction::SubNext) if kind == PickerKind::Car => self.open_brand_menu(window, cx),
+            Some(NavAction::SubPrev | NavAction::SubNext) if kind.is_car() => self.open_brand_menu(window, cx),
             _ => {}
         }
     }
@@ -4990,7 +5620,12 @@ impl CmApp {
     }
 
     fn drive_row_focused(&self, i: usize) -> bool {
-        self.input_device.shows_focus() && self.picker.is_none() && self.weather_menu.is_none() && self.drive_focus == i
+        self.input_device.shows_focus()
+            && self.picker.is_none()
+            && self.weather_menu.is_none()
+            && self.wfx_ctrl_menu.is_none()
+            && !self.grid_editor_open
+            && self.drive_focus == i
     }
 
     fn drive_row_el(
@@ -5009,9 +5644,9 @@ impl CmApp {
                 .items_center()
                 .justify_between()
                 .gap_3()
-                .min_h(px(46.))
+                .min_h(px(42.))
                 .px_3p5()
-                .py_1p5()
+                .py_1()
                 .rounded(px(theme::RADIUS_SM))
                 .when(divided && !focused, |d| {
                     d.border_b_1().border_color(theme::divider())
@@ -5026,19 +5661,139 @@ impl CmApp {
         .child(control)
     }
 
+    /// Stacked 7-mode selector (2 clean rows inside a recessed track) so every mode is 1 click away.
+    fn mode_row(&self, i: usize, divided: bool, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let focused = self.drive_row_focused(i);
+        let pill = |m: ModeKind, cx: &mut Context<Self>| {
+            let active = self.mode == m;
+            div()
+                .id(("mode-pill", m as usize))
+                .role(gpui::Role::Button)
+                .aria_label(m.label())
+                .flex_1()
+                .min_w_0()
+                .h(px(30.))
+                .px_2()
+                .rounded(px(theme::RADIUS_SM))
+                .border_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .when(active, |d| {
+                    d.bg(theme::active_pill())
+                        .border_color(theme::active_pill_border())
+                        .text_color(theme::text())
+                        .font_weight(FontWeight::SEMIBOLD)
+                })
+                .when(!active, |d| {
+                    d.bg(transparent_black())
+                        .border_color(transparent_black())
+                        .text_color(theme::muted())
+                        .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
+                })
+                .child(m.label())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.drive_focus = i;
+                    this.mode = m;
+                    let max_pos = this.effective_opponent_count() + 1;
+                    this.start_position = this.start_position.clamp(1, max_pos.max(1));
+                    cx.notify();
+                }))
+        };
+
+        let row1 = div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .child(pill(ModeKind::Practice, cx))
+            .child(pill(ModeKind::Hotlap, cx))
+            .child(pill(ModeKind::TrackDay, cx))
+            .child(pill(ModeKind::Race, cx));
+        let row2 = div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .child(pill(ModeKind::RaceWeekend, cx))
+            .child(pill(ModeKind::Drift, cx))
+            .child(pill(ModeKind::Drag, cx));
+
+        focus_ring(
+            div()
+                .id(("drow", i))
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .px_3p5()
+                .py_2()
+                .rounded(px(theme::RADIUS_SM))
+                .when(divided && !focused, |d| {
+                    d.border_b_1().border_color(theme::divider())
+                }),
+            focused,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.drive_focus = i;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().text_sm().text_color(theme::muted()).child("Mode"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::faint())
+                        .truncate()
+                        .child(self.mode.tagline()),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .p(px(3.))
+                .rounded(px(theme::RADIUS_SM + 2.))
+                .bg(theme::input_bg())
+                .border_1()
+                .border_color(theme::border())
+                .child(row1)
+                .child(row2),
+        )
+    }
+
     /// Time of day: label + current time on top, a full-width slider rail with hour ticks below.
     fn time_row(&self, i: usize, divided: bool, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        let span = (race::TIME_MAX - race::TIME_MIN) as f32;
-        let f = ((self.time_seconds.saturating_sub(race::TIME_MIN)) as f32 / span).clamp(0., 1.);
+        let is_24h = self.content.csp_wfx.conditions_24h;
+        let (tmin, tmax) = self.time_bounds();
+        let span = (tmax - tmin).max(1) as f32;
+        let f = ((self.time_seconds.saturating_sub(tmin)) as f32 / span).clamp(0., 1.);
         let hour = self.time_seconds / 3600;
-        let phase = match hour {
-            ..=10 => "Morning",
-            11..=13 => "Midday",
-            14..=16 => "Afternoon",
-            _ => "Evening",
+        let phase = if is_24h {
+            match hour {
+                0..=4 | 21..=24 => "Night",
+                5..=7 => "Dawn",
+                8..=10 => "Morning",
+                11..=13 => "Midday",
+                14..=16 => "Afternoon",
+                _ => "Dusk",
+            }
+        } else {
+            match hour {
+                ..=10 => "Morning",
+                11..=13 => "Midday",
+                14..=16 => "Afternoon",
+                _ => "Evening",
+            }
         };
         let rail_bounds = self.time_rail.clone();
-        // THUMB is 16px; the rail is inset by half of it so the thumb never overhangs at 08:00 / 18:00.
+        // THUMB is 16px; the rail is inset by half of it so the thumb never overhangs at min/max.
         let thumb = 16.;
         let rail = div()
             .relative()
@@ -5073,8 +5828,9 @@ impl CmApp {
                 }),
             )
             .child(rail);
+        let tick_labels: &[&str] = if is_24h { &TIME_TICKS_24H } else { &TIME_TICKS };
         let ticks = div().flex().justify_between().children(
-            TIME_TICKS.iter().map(|t| {
+            tick_labels.iter().map(|t| {
                 div()
                     .text_xs()
                     .whitespace_nowrap()
@@ -5106,7 +5862,14 @@ impl CmApp {
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(div().text_sm().text_color(theme::muted()).child("Time of day"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().text_sm().text_color(theme::muted()).child("Time of day"))
+                        .when(is_24h, |d| d.child(badge("24h", BadgeTone::Ok))),
+                )
                 .child(
                     div()
                         .flex()
@@ -5126,16 +5889,257 @@ impl CmApp {
         .child(ticks)
     }
 
-    /// Dropdown button showing the chosen weather; the menu itself is drawn by `weather_menu_overlay`.
+    /// WeatherFX controller / plan selector button (shown when CSP WeatherFX is active).
+    fn wfx_ctrl_button(&self, cx: &mut Context<Self>) -> Div {
+        let open = self.wfx_ctrl_menu.is_some();
+        let label = match self.active_wfx_controller() {
+            Some(c) if !c.follows_weather => format!("{} (Plan)", c.name),
+            Some(c) => c.name.clone(),
+            None => "Classic AC presets".into(),
+        };
+        let anchor = self.wfx_ctrl_anchor.clone();
+        div()
+            .relative()
+            .w(px(210.))
+            .child(
+                div()
+                    .id("wfx-ctrl-open")
+                    .role(gpui::Role::Button)
+                    .aria_label("WeatherFX plan")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .min_h(px(theme::MIN_TARGET_H))
+                    .px_3()
+                    .rounded(px(theme::RADIUS_SM))
+                    .border_1()
+                    .border_color(if open { theme::accent() } else { theme::border_strong() })
+                    .bg(theme::input_bg())
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::raised()))
+                    .when_some(
+                        (self.drive_rows().get(self.drive_focus) == Some(&DriveRow::WeatherPlan))
+                            .then(|| self.pad_label(NavAction::Confirm))
+                            .flatten(),
+                        |d, lbl| d.child(pad_badge(lbl)),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .child(
+                        icons::icon(
+                            if open { icons::CHEVRON_UP } else { icons::CHEVRON_DOWN },
+                            13.,
+                        )
+                        .text_color(theme::muted()),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.wfx_ctrl_menu.is_some() {
+                            this.wfx_ctrl_menu = None;
+                        } else {
+                            this.drive_focus = this
+                                .drive_rows()
+                                .iter()
+                                .position(|r| *r == DriveRow::WeatherPlan)
+                                .unwrap_or(0);
+                            this.open_wfx_ctrl_menu();
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(canvas(move |b, _, _| anchor.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+    }
+
+    fn wfx_ctrl_menu_overlay(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let focus = self.wfx_ctrl_menu?;
+        if !self.content.csp_wfx.wfx_enabled {
+            return None;
+        }
+        let anchor = self.wfx_ctrl_anchor.get();
+        let vp_h = f32::from(window.viewport_size().height);
+        let footer = theme::FOOTER_H + 1.;
+        let gap = 4.;
+        let count = self.content.csp_wfx.controllers.len() + 1;
+        let full_h = count as f32 * WEATHER_ROW_H + 2. * WEATHER_MENU_PAD + 2.;
+        let top = f32::from(anchor.origin.y);
+        let bottom = f32::from(anchor.origin.y + anchor.size.height);
+        let below = vp_h - footer - 8. - (bottom + gap);
+        let above = top - gap - (theme::TOP_BAR_H + 8.);
+        let (menu_top, menu_h) = if full_h <= below || below >= above {
+            (bottom + gap, full_h.min(below))
+        } else {
+            let h = full_h.min(above);
+            (top - gap - h, h)
+        };
+        let w = f32::from(anchor.size.width).max(260.);
+        let left = f32::from(anchor.origin.x + anchor.size.width) - w;
+        let shows = self.input_device.shows_focus();
+        let mut list = div()
+            .id("wfx-ctrl-menu-list")
+            .flex()
+            .flex_col()
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.wfx_ctrl_scroll);
+
+        for (i, ctrl) in self.content.csp_wfx.controllers.iter().enumerate() {
+            let active = self.weather_controller.as_deref() == Some(ctrl.id.as_str());
+            let id = ctrl.id.clone();
+            let tag = if ctrl.follows_weather { "Static" } else { "Dynamic" };
+            let row = div()
+                .id(("wfx-ctrl-opt", i))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .h(px(WEATHER_ROW_H))
+                .px_3()
+                .rounded(px(theme::RADIUS_SM))
+                .text_sm()
+                .cursor_pointer()
+                .when(active, |d| {
+                    d.bg(theme::active_pill())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                })
+                .when(!active, |d| {
+                    d.text_color(theme::muted())
+                        .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
+                })
+                .child(div().flex_1().min_w_0().truncate().child(ctrl.name.clone()))
+                .child(div().text_xs().text_color(theme::faint()).child(tag))
+                .when(active, |d| d.child(icons::icon(icons::CHECK, 13.).text_color(theme::accent())))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.weather_controller = Some(id.clone());
+                    this.wfx_ctrl_menu = None;
+                    cx.notify();
+                }));
+            list = list.child(focus_ring(row, shows && focus == i));
+        }
+
+        // Legacy classic AC presets option.
+        let classic_ix = self.content.csp_wfx.controllers.len();
+        let classic_active = self.weather_controller.is_none();
+        let classic_row = div()
+            .id(("wfx-ctrl-opt", classic_ix))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .h(px(WEATHER_ROW_H))
+            .px_3()
+            .rounded(px(theme::RADIUS_SM))
+            .text_sm()
+            .cursor_pointer()
+            .when(classic_active, |d| {
+                d.bg(theme::active_pill())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text())
+            })
+            .when(!classic_active, |d| {
+                d.text_color(theme::muted())
+                    .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
+            })
+            .child(div().flex_1().min_w_0().truncate().child("Classic AC presets"))
+            .child(div().text_xs().text_color(theme::faint()).child("Legacy"))
+            .when(classic_active, |d| {
+                d.child(icons::icon(icons::CHECK, 13.).text_color(theme::accent()))
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.weather_controller = None;
+                this.wfx_ctrl_menu = None;
+                cx.notify();
+            }));
+        list = list.child(focus_ring(classic_row, shows && focus == classic_ix));
+
+        let menu = div()
+            .id("wfx-ctrl-menu")
+            .absolute()
+            .left(px(left))
+            .top(px(menu_top))
+            .w(px(w))
+            .h(px(menu_h))
+            .p(px(WEATHER_MENU_PAD))
+            .rounded(px(theme::RADIUS_MD))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border_strong())
+            .shadow(vec![BoxShadow {
+                color: theme::shadow().into(),
+                offset: point(px(0.), px(8.)),
+                blur_radius: px(20.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(list);
+        Some(
+            div()
+                .id("wfx-ctrl-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.wfx_ctrl_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(menu)
+                .into_any_element(),
+        )
+    }
+
+    /// Weather selector button: CSP WeatherFX type, dynamic plan indicator, or classic AC preset.
     fn weather_button(&self, cx: &mut Context<Self>) -> Div {
+        if let Some(ctrl) = self.active_wfx_controller()
+            && !ctrl.follows_weather
+        {
+            return div()
+                .w(px(210.))
+                .min_h(px(theme::MIN_TARGET_H))
+                .px_3()
+                .rounded(px(theme::RADIUS_SM))
+                .border_1()
+                .border_color(theme::border())
+                .bg(theme::input_bg())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_xs()
+                .text_color(theme::muted())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("Driven by {}", ctrl.name)),
+                )
+                .child(badge("Auto", BadgeTone::Ok));
+        }
+
         let open = self.weather_menu.is_some();
-        let name = self
-            .content
-            .weather
-            .iter()
-            .find(|w| w.id == self.weather_id)
-            .map(|w| w.name.clone())
-            .unwrap_or_else(|| if self.weather_id.is_empty() { "No weather found".into() } else { self.weather_id.clone() });
+        let name = if self.active_wfx_controller().is_some() {
+            csp::csp_weather_label(self.csp_weather_type)
+        } else {
+            self.content
+                .weather
+                .iter()
+                .find(|w| w.id == self.weather_id)
+                .map(|w| w.name.clone())
+                .unwrap_or_else(|| {
+                    if self.weather_id.is_empty() {
+                        "No weather found".into()
+                    } else {
+                        self.weather_id.clone()
+                    }
+                })
+        };
         let anchor = self.weather_anchor.clone();
         div()
             .relative()
@@ -5176,7 +6180,11 @@ impl CmApp {
                         if this.weather_menu.is_some() {
                             this.weather_menu = None;
                         } else {
-                            this.drive_focus = this.drive_rows().iter().position(|r| *r == DriveRow::Weather).unwrap_or(0);
+                            this.drive_focus = this
+                                .drive_rows()
+                                .iter()
+                                .position(|r| *r == DriveRow::Weather)
+                                .unwrap_or(0);
                             this.open_weather_menu();
                         }
                         cx.notify();
@@ -5189,11 +6197,25 @@ impl CmApp {
     /// it when there is not enough room above the footer.
     fn weather_menu_overlay(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let focus = self.weather_menu?;
+        let is_wfx = self.active_wfx_controller().is_some_and(|c| c.follows_weather);
+        let wfx_types = if is_wfx {
+            self.content.csp_wfx.weather_types()
+        } else {
+            Vec::new()
+        };
+        let count = if is_wfx {
+            wfx_types.len()
+        } else {
+            self.content.weather.len()
+        };
+        if count == 0 {
+            return None;
+        }
         let anchor = self.weather_anchor.get();
         let vp_h = f32::from(window.viewport_size().height);
         let footer = theme::FOOTER_H + 1.;
         let gap = 4.;
-        let full_h = self.content.weather.len() as f32 * WEATHER_ROW_H + 2. * WEATHER_MENU_PAD + 2.;
+        let full_h = count as f32 * WEATHER_ROW_H + 2. * WEATHER_MENU_PAD + 2.;
         let top = f32::from(anchor.origin.y);
         let bottom = f32::from(anchor.origin.y + anchor.size.height);
         let below = vp_h - footer - 8. - (bottom + gap);
@@ -5214,30 +6236,74 @@ impl CmApp {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.weather_scroll);
-        for (i, w) in self.content.weather.iter().enumerate() {
-            let active = w.id == self.weather_id;
-            let id = w.id.clone();
-            let row = div()
-                .id(("weather-opt", i))
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .justify_between()
-                .h(px(WEATHER_ROW_H))
-                .px_3()
-                .rounded(px(theme::RADIUS_SM))
-                .text_sm()
-                .cursor_pointer()
-                .when(active, |d| d.bg(theme::active_pill()).font_weight(FontWeight::SEMIBOLD).text_color(theme::text()))
-                .when(!active, |d| d.text_color(theme::muted()).hover(|s| s.bg(theme::raised()).text_color(theme::text())))
-                .child(div().flex_1().min_w_0().truncate().child(w.name.clone()))
-                .when(active, |d| d.child(icons::icon(icons::CHECK, 13.).text_color(theme::accent())))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.weather_id = id.clone();
-                    this.weather_menu = None;
-                    cx.notify();
-                }));
-            list = list.child(focus_ring(row, shows && focus == i));
+        if is_wfx {
+            for (i, wt) in wfx_types.iter().enumerate() {
+                let active = wt.id == self.csp_weather_type;
+                let id = wt.id;
+                let row = div()
+                    .id(("weather-opt", i))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .h(px(WEATHER_ROW_H))
+                    .px_3()
+                    .rounded(px(theme::RADIUS_SM))
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(theme::active_pill())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                    })
+                    .when(!active, |d| {
+                        d.text_color(theme::muted())
+                            .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
+                    })
+                    .child(div().flex_1().min_w_0().truncate().child(wt.label))
+                    .when(wt.wet, |d| d.child(div().text_xs().text_color(theme::faint()).child("Wet")))
+                    .when(active, |d| d.child(icons::icon(icons::CHECK, 13.).text_color(theme::accent())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.csp_weather_type = id;
+                        this.weather_menu = None;
+                        cx.notify();
+                    }));
+                list = list.child(focus_ring(row, shows && focus == i));
+            }
+        } else {
+            for (i, w) in self.content.weather.iter().enumerate() {
+                let active = w.id == self.weather_id;
+                let id = w.id.clone();
+                let row = div()
+                    .id(("weather-opt", i))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .h(px(WEATHER_ROW_H))
+                    .px_3()
+                    .rounded(px(theme::RADIUS_SM))
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(theme::active_pill())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                    })
+                    .when(!active, |d| {
+                        d.text_color(theme::muted())
+                            .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
+                    })
+                    .child(div().flex_1().min_w_0().truncate().child(w.name.clone()))
+                    .when(active, |d| d.child(icons::icon(icons::CHECK, 13.).text_color(theme::accent())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.weather_id = id.clone();
+                        this.weather_menu = None;
+                        cx.notify();
+                    }));
+                list = list.child(focus_ring(row, shows && focus == i));
+            }
         }
         let menu = div()
             .id("weather-menu")
@@ -5542,47 +6608,176 @@ impl CmApp {
             })),
         );
 
-        let weather_ix = rows.iter().position(|r| *r == DriveRow::Weather).unwrap_or(rows.len());
+        let cond_start_ix = rows
+            .iter()
+            .position(|r| matches!(r, DriveRow::WeatherPlan | DriveRow::Weather))
+            .unwrap_or(rows.len());
         let mut session_card = group_card().child(group_header("Session", None));
-        let mut cond_card = group_card().child(group_header("Conditions", None));
+        let cond_meta: Option<SharedString> = if self.content.csp_wfx.wfx_enabled {
+            Some(format!("WeatherFX · {}", self.content.csp_wfx.style_label()).into())
+        } else if self.content.csp_wfx.conditions_24h {
+            Some("CSP · 24h".into())
+        } else {
+            None
+        };
+        let mut cond_card = group_card().child(group_header("Conditions", cond_meta));
+
+        let pitboxes = track.and_then(|t| t.layout.pitboxes);
+        let eff_opps = self.effective_opponent_count();
+        let over_pits = self.mode.has_ai() && pitboxes.is_some_and(|p| eff_opps + 1 > p);
 
         for (i, row) in rows.iter().enumerate().skip(2) {
             let row = *row;
-            let in_cond = i >= weather_ix;
+            let in_cond = i >= cond_start_ix;
             let divided = if in_cond {
                 i + 1 < rows.len()
             } else {
-                i + 1 < weather_ix
+                i + 1 < cond_start_ix
             };
             let el = match row {
-                DriveRow::Mode => self.drive_row(
+                DriveRow::Mode => self.mode_row(i, divided, cx),
+                DriveRow::Minutes => {
+                    let mins = if self.mode == ModeKind::TrackDay {
+                        self.trackday_minutes
+                    } else {
+                        self.practice_minutes
+                    };
+                    let label = if mins == 0 {
+                        "Unlimited".to_string()
+                    } else {
+                        format!("{mins} min")
+                    };
+                    self.drive_row(i, "Duration", self.stepper("minutes", label, row, 88., cx), divided, cx)
+                }
+                DriveRow::PracticeMinutes => {
+                    let label = if self.weekend_practice == 0 {
+                        "Skip".to_string()
+                    } else {
+                        format!("{} min", self.weekend_practice)
+                    };
+                    self.drive_row(i, "Practice", self.stepper("wk-prac", label, row, 88., cx), divided, cx)
+                }
+                DriveRow::QualifyingMinutes => self.drive_row(
                     i,
-                    "Mode",
+                    "Qualifying",
+                    self.stepper("wk-qual", format!("{} min", self.weekend_qualifying), row, 88., cx),
+                    divided,
+                    cx,
+                ),
+                DriveRow::Laps => self.drive_row(
+                    i,
+                    if self.mode == ModeKind::RaceWeekend { "Race laps" } else { "Laps" },
+                    self.stepper("laps", self.laps.to_string(), row, 88., cx),
+                    divided,
+                    cx,
+                ),
+                DriveRow::DragMatches => self.drive_row(
+                    i,
+                    "Matches",
+                    self.stepper("drag-matches", self.drag_matches.to_string(), row, 88., cx),
+                    divided,
+                    cx,
+                ),
+                DriveRow::DriftStart => self.drive_row(
+                    i,
+                    "Start point",
                     segmented(vec![
-                        chip("mode-practice", "Practice", self.mode == ModeKind::Practice).on_click(cx.listener(|this, _, _, cx| {
-                            this.mode = ModeKind::Practice;
-                            cx.notify();
-                        })),
-                        chip("mode-hotlap", "Hotlap", self.mode == ModeKind::Hotlap).on_click(cx.listener(|this, _, _, cx| {
-                            this.mode = ModeKind::Hotlap;
-                            cx.notify();
-                        })),
-                        chip("mode-race", "Race", self.mode == ModeKind::Race).on_click(cx.listener(|this, _, _, cx| {
-                            this.mode = ModeKind::Race;
-                            cx.notify();
-                        })),
+                        chip("drift-pit", "Pit lane", self.drift_start == DriftStart::Pit).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.drift_start = DriftStart::Pit;
+                                cx.notify();
+                            }),
+                        ),
+                        chip("drift-start", "Grid", self.drift_start == DriftStart::Start).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.drift_start = DriftStart::Start;
+                                cx.notify();
+                            }),
+                        ),
                     ]),
                     divided,
                     cx,
                 ),
-                DriveRow::Minutes => {
-                    let label = if self.practice_minutes == 0 { "Unlimited".to_string() } else { format!("{} min", self.practice_minutes) };
-                    self.drive_row(i, "Duration", self.stepper("minutes", label, row, 88., cx), divided, cx)
+                DriveRow::Opponents => self.drive_row(
+                    i,
+                    "Opponents",
+                    self.stepper("opponents", self.opponents.to_string(), row, 88., cx),
+                    divided,
+                    cx,
+                ),
+                DriveRow::AiGrid => {
+                    let summary = self.grid_summary();
+                    let grid_label = if self.mode == ModeKind::Drag {
+                        "Opponent"
+                    } else {
+                        "AI grid"
+                    };
+                    let btn_label = if self.custom_grid { "Edit" } else { "Customize" };
+                    let warn_text = if over_pits {
+                        pitboxes.map(|p| format!("Exceeds {p} pit boxes"))
+                    } else {
+                        None
+                    };
+                    self.drive_row_el(
+                        i,
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .flex_1()
+                            .child(div().text_sm().text_color(theme::muted()).child(grid_label))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if over_pits { theme::error() } else { theme::faint() })
+                                    .truncate()
+                                    .child(warn_text.unwrap_or(summary)),
+                            ),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_shrink_0()
+                            .when(self.custom_grid, |d| {
+                                d.child(
+                                    button("grid-auto-inline", "Auto").on_click(cx.listener(
+                                        |this, _, _, cx| this.reset_grid_to_auto(cx),
+                                    )),
+                                )
+                            })
+                            .child(
+                                button_icon("grid-open", icons::USERS, btn_label).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.drive_focus = i;
+                                        this.open_grid_editor(cx);
+                                    }),
+                                ),
+                            ),
+                        divided,
+                        cx,
+                    )
                 }
-                DriveRow::Laps => self.drive_row(i, "Laps", self.stepper("laps", self.laps.to_string(), row, 88., cx), divided, cx),
-                DriveRow::Opponents => self.drive_row(i, "Opponents", self.stepper("opponents", self.opponents.to_string(), row, 88., cx), divided, cx),
-                DriveRow::Ai => self.drive_row(i, "AI strength", self.stepper("ai", format!("{}%", self.ai_level), row, 88., cx), divided, cx),
-                DriveRow::Grid => self.drive_row(i, "Start position", self.stepper("grid", self.start_position.to_string(), row, 88., cx), divided, cx),
+                DriveRow::Ai => self.drive_row(
+                    i,
+                    "AI strength",
+                    self.stepper("ai", format!("{}%", self.ai_level), row, 88., cx),
+                    divided,
+                    cx,
+                ),
+                DriveRow::AiAggression => self.drive_row(
+                    i,
+                    "AI aggression",
+                    self.stepper("ai-aggr", format!("{}%", self.ai_aggression), row, 88., cx),
+                    divided,
+                    cx,
+                ),
+                DriveRow::Grid => self.drive_row(
+                    i,
+                    "Start position",
+                    self.stepper("grid", format!("P{}", self.start_position), row, 88., cx),
+                    divided,
+                    cx,
+                ),
                 DriveRow::Penalties => self.drive_row(
                     i,
                     "Penalties",
@@ -5599,22 +6794,65 @@ impl CmApp {
                     divided,
                     cx,
                 ),
+                DriveRow::WeatherPlan => self.drive_row(
+                    i,
+                    "Weather plan",
+                    self.wfx_ctrl_button(cx),
+                    divided,
+                    cx,
+                ),
+                DriveRow::Weather => {
+                    let wet_warn = self.active_wfx_controller().is_some_and(|c| c.follows_weather)
+                        && csp::is_wet_weather(self.csp_weather_type)
+                        && !self.content.csp_wfx.rain_fx_enabled;
+                    self.drive_row_el(
+                        i,
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(div().text_sm().text_color(theme::muted()).child("Weather"))
+                            .when(wet_warn, |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::error())
+                                        .child("RainFX is off in CSP"),
+                                )
+                            }),
+                        self.weather_button(cx),
+                        divided,
+                        cx,
+                    )
+                }
                 DriveRow::Time => self.time_row(i, divided, cx),
+                DriveRow::TimeSpeed => self.drive_row(
+                    i,
+                    "Time speed",
+                    self.stepper("time-mult", fmt_time_mult(self.time_multiplier), row, 88., cx),
+                    divided,
+                    cx,
+                ),
                 DriveRow::Temp => {
-                    let road = race::road_temperature(self.time_seconds as f64, self.ambient as f64, 1.0);
+                    let coeff = self.active_weather_temp_coeff();
+                    let road = race::road_temperature(self.time_seconds as f64, self.ambient as f64, coeff);
                     self.drive_row_el(
                         i,
                         div()
                             .flex()
                             .flex_col()
                             .child(div().text_sm().text_color(theme::muted()).child("Air temperature"))
-                            .child(div().text_xs().text_color(theme::faint()).child(format!("Road {road:.0}°C at {}", fmt_time(self.time_seconds)))),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::faint())
+                                    .child(format!("Road {road:.0}°C at {}", fmt_time(self.time_seconds))),
+                            ),
                         self.stepper("temp", format!("{}°C", self.ambient), row, 88., cx),
                         divided,
                         cx,
                     )
                 }
-                DriveRow::Weather => self.drive_row(i, "Weather", self.weather_button(cx), divided, cx),
                 DriveRow::Car | DriveRow::Track => continue,
             };
             if in_cond {
@@ -5708,8 +6946,9 @@ impl CmApp {
                             .h_full()
                             .gap_3()
                             .overflow_y_scroll()
-                            .child(session_card)
-                            .child(cond_card),
+                            .track_scroll(&self.drive_right_scroll)
+                            .child(session_card.flex_shrink_0())
+                            .child(cond_card.flex_shrink_0()),
                     ),
             )
     }
@@ -5724,11 +6963,20 @@ impl CmApp {
         // Tracks overlay their map and layout count: sibling layouts often share one preview image.
         let mut overlay: Option<(Option<Arc<ac_core::ai_line::RacingLine>>, Option<PathBuf>, usize)> = None;
         let (ix, title, sub, image, current, health) = match kind {
-            PickerKind::Car => {
+            PickerKind::Car | PickerKind::GridAdd | PickerKind::GridReplace(_) => {
                 let ix = self.cars_view[pos];
                 let c = &self.content.cars[ix];
                 let sub = [c.brand.clone(), c.class.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-                (ix, c.name.clone(), sub, c.preview().map(|p| p.to_path_buf()), self.car == Some(ix), &c.health)
+                let is_cur = match kind {
+                    PickerKind::Car => self.car == Some(ix),
+                    PickerKind::GridAdd => false,
+                    PickerKind::GridReplace(slot) => self
+                        .custom_opponents
+                        .get(slot)
+                        .is_some_and(|o| o.car_id == c.id),
+                    PickerKind::Track => false,
+                };
+                (ix, c.name.clone(), sub, c.preview().map(|p| p.to_path_buf()), is_cur, &c.health)
             }
             PickerKind::Track => {
                 let ix = self.tracks_view[pos];
@@ -5885,10 +7133,17 @@ impl CmApp {
         };
 
         match kind {
-            PickerKind::Car => {
+            PickerKind::Car | PickerKind::GridAdd | PickerKind::GridReplace(_) => {
                 let ix = self.cars_view[pos];
                 let c = &self.content.cars[ix];
-                let current = self.car == Some(ix);
+                let current = match kind {
+                    PickerKind::Car => self.car == Some(ix),
+                    PickerKind::GridReplace(slot) => self
+                        .custom_opponents
+                        .get(slot)
+                        .is_some_and(|o| o.car_id == c.id),
+                    _ => false,
+                };
                 let meta = [
                     c.brand.clone(),
                     c.class.clone(),
@@ -6489,14 +7744,19 @@ impl CmApp {
 
     fn picker_sheet(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let kind = self.picker.unwrap_or(PickerKind::Car);
-        let cars = kind == PickerKind::Car;
+        let cars = kind.is_car();
         if cars && self.brand_menu_focus.is_some() {
             return self.brand_menu(cx).into_any_element();
         }
         let dev = self.glyph_device();
         let (title, filter, counter, sort_label, desc) = if cars {
+            let heading = match kind {
+                PickerKind::GridAdd => "Add AI car to grid",
+                PickerKind::GridReplace(_) => "Choose AI car",
+                _ => "Choose a car",
+            };
             (
-                "Choose a car",
+                heading,
                 self.car_filter.clone(),
                 count_label(self.cars_view.len(), self.content.cars.len(), "cars"),
                 self.car_sort.label(),
@@ -8082,11 +9342,17 @@ impl Render for CmApp {
             .child(self.tab_bar(cx))
             .child(div().flex_1().min_h_0().min_w_0().child(page))
             .child(self.footer_bar(status, status_err, cx))
-            .children(if self.page == Page::QuickDrive && self.picker.is_none() {
+            .children(if self.page == Page::QuickDrive && self.picker.is_none() && !self.grid_editor_open {
                 self.weather_menu_overlay(window, cx)
             } else {
                 None
             })
+            .children(if self.page == Page::QuickDrive && self.picker.is_none() && !self.grid_editor_open {
+                self.wfx_ctrl_menu_overlay(window, cx)
+            } else {
+                None
+            })
+            .children(self.grid_editor_overlay(cx))
             .children(self.picker.map(|_| {
                 div()
                     .absolute()

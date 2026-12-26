@@ -769,6 +769,7 @@ pub fn quick_drive_for(base: &QuickDrive, car: &str, skin: &str, track: &str, la
         track_id: track.to_owned(),
         layout_id: layout.map(str::to_owned),
         mode: Mode::Practice { minutes: 0 },
+        custom_grid: false,
         opponents: Vec::new(),
         ..base.clone()
     }
