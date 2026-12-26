@@ -17,7 +17,10 @@ With no command, opens the GUI.
   online info <host:http_port>      one server: session, cars, free slots
   online join <host:http_port> <car> [password]
                                     join a server with your Drive settings
-  where                             show detected paths";
+  uri <acmanager://...>             parse and print an acmanager:// link
+  where                             show detected paths
+
+Passing an acmanager://... link directly opens the GUI on that server or mod.";
 
 fn steam_id() -> anyhow::Result<String> {
     online::steam_id().ok_or_else(|| anyhow::anyhow!("no Steam account found; sign in to Steam once"))
@@ -185,6 +188,10 @@ fn run_inner(args: &[String]) -> anyhow::Result<()> {
         ["online", "list", rest @ ..] => online_list(rest.first().map(|n| n.parse()).transpose()?.unwrap_or(30))?,
         ["online", "info", address] => online_info(address)?,
         ["online", "join", address, car, rest @ ..] => online_join(address, car, rest.first().copied().unwrap_or(""))?,
+        ["uri", raw] => {
+            let parsed = ac_core::uri::parse(raw)?;
+            println!("{}", parsed.summary());
+        }
         ["where"] => {
             println!("steam roots: {:?}", paths::steam_roots());
             println!("libraries:   {:?}", paths::steam_libraries());

@@ -30,6 +30,7 @@ pub mod results;
 pub mod settings;
 pub mod setups;
 pub mod update;
+pub mod uri;
 
 /// Steam app id of Assetto Corsa.
 pub const AC_APP_ID: u32 = 244210;

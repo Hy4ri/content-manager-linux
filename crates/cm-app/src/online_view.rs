@@ -302,6 +302,8 @@ struct Detail {
     loading: bool,
     /// The server's id of the chosen car.
     car: Option<String>,
+    /// Car requested by an `acmanager://race/online` invite link, preferred when available.
+    preferred_car: Option<String>,
     /// Password field (when needed) first, then the car cards.
     focus: usize,
     generation: u64,
@@ -520,6 +522,9 @@ impl OnlineView {
     pub fn set_installed(&mut self, installed: Installed, cx: &mut Context<Self>) {
         self.installed = installed;
         self.rebuild_search();
+        if self.detail.is_some() {
+            self.pick_default_car();
+        }
         self.refilter(cx);
     }
 
@@ -1130,6 +1135,25 @@ impl OnlineView {
 
     // ---------- server page ----------
 
+    /// Opens a server invite link straight on its join view.
+    pub fn open_invite(&mut self, invite: &ac_core::uri::ServerInvite, cx: &mut Context<Self>) {
+        let address = invite.address();
+        if let Some(pw) = &invite.password {
+            self.passwords.insert(address.clone(), pw.clone());
+        }
+        self.open_detail(address, None, cx);
+        if let Some(d) = self.detail.as_mut() {
+            d.preferred_car = invite.car.clone();
+        }
+        if invite.password.is_none() && invite.has_encrypted_password {
+            self.message = Some((
+                "This invite link includes an encrypted Content Manager password. Enter the server password manually.".into(),
+                false,
+            ));
+        }
+        cx.notify();
+    }
+
     fn open_detail(&mut self, address: String, seed: Option<Server>, cx: &mut Context<Self>) {
         if self.source == Source::Lobby {
             let q = self.search.read(cx).text();
@@ -1152,6 +1176,7 @@ impl OnlineView {
             error: None,
             loading: false,
             car: None,
+            preferred_car: None,
             focus: 0,
             generation: self.detail_generation,
         });
@@ -1263,10 +1288,12 @@ impl OnlineView {
         if d.car.as_deref().is_some_and(keep) {
             return;
         }
+        let preferred = d.preferred_car.clone();
         let base = self.config.base.car_id.clone();
-        d.car = choices
-            .iter()
-            .find(|c| c.id.eq_ignore_ascii_case(&base) && Self::choice_available(c))
+        d.car = preferred
+            .as_deref()
+            .and_then(|p| choices.iter().find(|c| c.id.eq_ignore_ascii_case(p) && Self::choice_available(c)))
+            .or_else(|| choices.iter().find(|c| c.id.eq_ignore_ascii_case(&base) && Self::choice_available(c)))
             .or_else(|| choices.iter().find(|c| Self::choice_available(c)))
             .map(|c| c.id.clone());
     }
