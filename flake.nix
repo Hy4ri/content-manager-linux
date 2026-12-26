@@ -65,11 +65,12 @@
                 desktopName = "Content Manager (Rust)";
                 genericName = "Assetto Corsa Launcher";
                 comment = "Native launcher for Assetto Corsa: Quick Drive, cars, tracks, mod install";
-                exec = "cm-rs";
+                exec = "cm-rs %u";
                 icon = "cm-rs";
                 terminal = false;
                 categories = [ "Game" ];
                 keywords = [ "Assetto Corsa" "AC" "Racing" "Content Manager" "Proton" ];
+                mimeTypes = [ "x-scheme-handler/acmanager" ];
                 startupWMClass = "cm-rs";
               };
 

@@ -46,11 +46,12 @@ Type=Application
 Name=Content Manager (Rust)
 GenericName=Assetto Corsa Launcher
 Comment=Native launcher for Assetto Corsa: Quick Drive, cars, tracks, mod install
-Exec=cm-rs
+Exec=cm-rs %u
 Icon=cm-rs
 Terminal=false
 Categories=Game;
 Keywords=Assetto Corsa;AC;Racing;Content Manager;Proton;
+MimeType=x-scheme-handler/acmanager;
 StartupWMClass=cm-rs
 EOF
 

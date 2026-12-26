@@ -9,6 +9,7 @@ mod content_sort;
 mod csp_view;
 mod events_view;
 mod icons;
+mod ipc;
 mod mods_view;
 mod nav;
 mod online_view;
@@ -33,11 +34,25 @@ fn main() {
     if let Some(code) = browser_engine::subprocess_exit() {
         std::process::exit(code);
     }
-    // `cm-rs <command> ...` runs the command-line tools instead of the GUI.
+    // `cm-rs acmanager://...` opens the GUI on that invite/mod link (or forwards to a running instance).
+    // Any other argument runs the command-line tools instead of the GUI.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if !args.is_empty() {
-        std::process::exit(cli::run(&args));
-    }
+    let initial_uri = match args.as_slice() {
+        [] => None,
+        [raw] if ac_core::uri::is_uri(raw) => match ac_core::uri::parse(raw) {
+            Ok(parsed) => {
+                if ipc::try_forward(raw) {
+                    std::process::exit(0);
+                }
+                Some(parsed)
+            }
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                std::process::exit(1);
+            }
+        },
+        _ => std::process::exit(cli::run(&args)),
+    };
 
     let runtime = match browser_engine::BrowserRuntime::initialize() {
         Ok(runtime) => Some(std::rc::Rc::new(runtime)),
@@ -178,12 +193,16 @@ fn main() {
                 app_id: Some("cm-rs".into()),
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 cx.new(|cx| {
                     #[allow(unused_mut)]
                     let mut app = app::CmApp::new(cx);
                     #[cfg(target_os = "linux")]
                     app.start_pad_nav(window, cx);
+                    app.start_uri_listener(window, cx);
+                    if let Some(uri) = initial_uri {
+                        app.handle_uri(uri, window, cx);
+                    }
                     app.focus_root(window, cx);
                     app
                 })

@@ -474,6 +474,7 @@ pub struct CmApp {
     track_scroll: UniformListScrollHandle,
     /// Controller navigation task and which Quick Drive list the D-pad drives.
     pad_nav: Option<gpui::Task<()>>,
+    uri_listener: Option<gpui::Task<()>>,
     /// The press that finishes a bind capture is also seen by the nav reader; ignore it until this time.
     pad_mute_until: Option<std::time::Instant>,
     root_focus: FocusHandle,
@@ -745,6 +746,7 @@ impl CmApp {
             car_scroll: UniformListScrollHandle::new(),
             track_scroll: UniformListScrollHandle::new(),
             pad_nav: None,
+            uri_listener: None,
             pad_mute_until: None,
             root_focus: cx.focus_handle(),
             drive_focus: 0,
@@ -3578,6 +3580,174 @@ impl CmApp {
             _ => {}
         }
         cx.notify();
+    }
+
+    fn open_mod_url_in_browser(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_browser(window, cx);
+        if let Some(browser) = &self.browser {
+            browser.update(cx, |b, cx| {
+                b.open_url(url, window, cx);
+                b.set_active(true, cx);
+            });
+        }
+        self.page = Page::Browser;
+        cx.notify();
+    }
+
+    pub fn handle_uri(
+        &mut self,
+        uri: ac_core::uri::CmUri,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use ac_core::uri::{CmUri, DownloadOutcome};
+        match uri {
+            CmUri::Launch => {}
+            CmUri::JoinServer(invite) => {
+                if self.ac_root.is_none() {
+                    self.goto_page(Page::Settings, window, cx);
+                    self.set_status(
+                        "Set your Assetto Corsa folder in Settings before joining a server.",
+                        true,
+                        cx,
+                    );
+                    return;
+                }
+                self.goto_page(Page::Online, window, cx);
+                if let Some(online) = self.online.clone() {
+                    online.update(cx, |v, cx| v.open_invite(&invite, cx));
+                }
+            }
+            CmUri::InstallMod { urls, .. } => {
+                if self.ac_root.is_none() {
+                    self.goto_page(Page::Settings, window, cx);
+                    self.set_status(
+                        "Set your Assetto Corsa folder in Settings before installing mods.",
+                        true,
+                        cx,
+                    );
+                    return;
+                }
+                if self.busy || self.download_working {
+                    self.set_status(
+                        "Wait for the current mod operation to finish before opening another link.",
+                        true,
+                        cx,
+                    );
+                    return;
+                }
+                let Some((first, rest)) = urls.split_first() else {
+                    return;
+                };
+                if ac_core::uri::looks_like_archive_url(first) {
+                    let direct_url = first.clone();
+                    let extra_urls: Vec<String> = rest.to_vec();
+                    self.goto_page(Page::Install, window, cx);
+                    self.install_generation = self.install_generation.wrapping_add(1);
+                    let generation = self.install_generation;
+                    self.install = None;
+                    self.set_status(format!("Downloading {direct_url}…"), false, cx);
+                    cx.spawn_in(window, async move |this, cx| {
+                        let url = direct_url.clone();
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let created = std::cell::RefCell::new(None);
+                                let outcome = ac_core::uri::download_archive(&url, |name| {
+                                    let path = crate::browser_downloads::target_download_path(0, name)
+                                        .map_err(anyhow::Error::from)?;
+                                    *created.borrow_mut() = Some(path.clone());
+                                    Ok(path)
+                                });
+                                if let Some(path) = created.into_inner() {
+                                    crate::browser_downloads::finish_download(&path);
+                                }
+                                outcome
+                            })
+                            .await;
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if this.install_generation != generation {
+                                return;
+                            }
+                            match res {
+                                Ok(DownloadOutcome::Downloaded { path, .. }) => {
+                                    for extra in &extra_urls {
+                                        this.open_mod_url_in_browser(extra, window, cx);
+                                    }
+                                    this.preview_archive(path, cx);
+                                }
+                                Ok(DownloadOutcome::NeedsBrowser) => {
+                                    this.open_mod_url_in_browser(&direct_url, window, cx);
+                                    for extra in &extra_urls {
+                                        this.open_mod_url_in_browser(extra, window, cx);
+                                    }
+                                    this.set_status(
+                                        "Mod link opened a web page; finish downloading in the Mod Browser.",
+                                        false,
+                                        cx,
+                                    );
+                                }
+                                Err(e) => {
+                                    this.open_mod_url_in_browser(&direct_url, window, cx);
+                                    for extra in &extra_urls {
+                                        this.open_mod_url_in_browser(extra, window, cx);
+                                    }
+                                    this.set_status(
+                                        format!("Direct download failed ({e:#}); opened in Mod Browser."),
+                                        true,
+                                        cx,
+                                    );
+                                }
+                            }
+                        });
+                    })
+                    .detach();
+                } else {
+                    for url in &urls {
+                        self.open_mod_url_in_browser(url, window, cx);
+                    }
+                    self.set_status(
+                        "Opened mod link in the Mod Browser.",
+                        false,
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn start_uri_listener(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(listener) = crate::ipc::start_listener() else {
+            return;
+        };
+        self.uri_listener = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+                let mut pending = Vec::new();
+                while let Ok(raw) = listener.rx.try_recv() {
+                    pending.push(raw);
+                }
+                if pending.is_empty() {
+                    continue;
+                }
+                let ok = this.update_in(cx, |this, window, cx| {
+                    for raw in pending {
+                        match ac_core::uri::parse(&raw) {
+                            Ok(uri) => {
+                                this.handle_uri(uri, window, cx);
+                                cx.activate(true);
+                            }
+                            Err(e) => this.set_status(format!("Invalid acmanager:// link: {e:#}"), true, cx),
+                        }
+                    }
+                });
+                if ok.is_err() {
+                    return;
+                }
+            }
+        }));
     }
 
     #[cfg(target_os = "linux")]
