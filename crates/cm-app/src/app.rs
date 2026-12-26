@@ -15,11 +15,12 @@ use ac_core::settings::{PickerView, Settings};
 use ac_core::doctor::{self, CheckStatus, DoctorReport};
 use ac_core::{acd, install, launch, mods, paths, update};
 use gpui::{
-    App, Bounds, BoxShadow, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
-    KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, PathPromptOptions, Pixels, ScrollHandle, ScrollStrategy, SharedString,
-    UniformListScrollHandle, Window, canvas, deferred, div, img, linear_color_stop,
-    linear_gradient, point, prelude::*, px, relative, transparent_black, uniform_list,
+    App, Bounds, BoxShadow, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle,
+    Focusable, FontWeight, KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, ScrollHandle,
+    ScrollStrategy, SharedString, Stateful, UniformListScrollHandle, Window, canvas, deferred,
+    div, img, linear_color_stop, linear_gradient, point, prelude::*, px, relative,
+    transparent_black, uniform_list,
 };
 
 use crate::browser_downloads::{download_base_dir, manage_archives};
@@ -40,9 +41,10 @@ use crate::text_input::TextInput;
 use crate::theme;
 use crate::widgets::{
     BadgeTone, SwitchSubTab, badge, button, button_icon, button_icon_pad, button_pad, car_badge,
-    check_pill, chip, danger_button, field, focus_ring, focus_ring_card, group_card, group_header,
-    h_scroller, hint, hint_bar, icon_button, pad_badge, panel, picture, primary_button_disabled,
-    primary_button_icon, section_title, segmented, shorten_path, stat_tile, sub_tabs, track_map,
+    check_pill, chip, danger_button, field, focus_ring, focus_ring_card, focus_ring_card_bordered,
+    group_card, group_header, h_scroller, hint, hint_bar, icon_button, pad_badge, panel, picture,
+    primary_button_disabled, primary_button_icon, section_title, segmented, shorten_path,
+    stat_tile, sub_tabs, track_map,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -434,11 +436,17 @@ struct InstallState {
 }
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../packaging/icons/cm-rs-64.png");
+const SUPPORT_URL: &str = "https://ko-fi.com/m_5_7";
 
 pub struct CmApp {
     app_icon: Arc<gpui::Image>,
     /// A newer GitHub release found at launch; `None` until found or after dismissing.
     new_release: Option<update::Release>,
+    /// Support-the-project Ko-fi dialog state.
+    support_open: bool,
+    support_focus: usize,
+    support_copied: bool,
+    support_copied_gen: u64,
     settings: Settings,
     ac_root: Option<PathBuf>,
     content: Arc<Content>,
@@ -704,6 +712,10 @@ impl CmApp {
                 APP_ICON_PNG.to_vec(),
             )),
             new_release: None,
+            support_open: false,
+            support_focus: 0,
+            support_copied: false,
+            support_copied_gen: 0,
             page: if ac_root.is_some() {
                 Page::QuickDrive
             } else {
@@ -843,7 +855,6 @@ impl CmApp {
         let url = release.url.clone();
         Some(
             div()
-                .ml_auto()
                 .flex()
                 .flex_shrink_0()
                 .items_center()
@@ -887,6 +898,340 @@ impl CmApp {
                             cx.notify();
                         })),
                 ),
+        )
+    }
+
+    fn open_support(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.support_open = true;
+        self.support_focus = 0;
+        self.support_copied = false;
+        self.weather_menu = None;
+        window.focus(&self.root_focus, cx);
+        cx.notify();
+    }
+
+    fn close_support(&mut self, cx: &mut Context<Self>) {
+        self.support_open = false;
+        self.support_copied = false;
+        cx.notify();
+    }
+
+    fn copy_support_link(&mut self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(SUPPORT_URL.to_string()));
+        self.support_copied = true;
+        self.support_copied_gen = self.support_copied_gen.wrapping_add(1);
+        let generation = self.support_copied_gen;
+        self.set_status("Copied Ko-fi link to clipboard", false, cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(2500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.support_copied_gen == generation {
+                    this.support_copied = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_support_in_browser(&mut self, cx: &mut Context<Self>) {
+        match mods::open_url(SUPPORT_URL) {
+            Ok(()) => {
+                self.support_open = false;
+                self.support_copied = false;
+                self.set_status("Opened Ko-fi in browser", false, cx);
+            }
+            Err(e) => self.set_status(format!("{e:#}"), true, cx),
+        }
+    }
+
+    /// Top-right button that opens the Ko-fi support dialog.
+    fn support_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let open = self.support_open;
+        div()
+            .id("support-project")
+            .role(gpui::Role::Button)
+            .aria_label("Support the project")
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .flex_shrink_0()
+            .h(px(30.))
+            .px_3()
+            .rounded_full()
+            .border_1()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .when(open, |d| {
+                d.bg(theme::accent_soft())
+                    .border_color(theme::accent_border())
+                    .text_color(theme::text())
+            })
+            .when(!open, |d| {
+                d.bg(theme::raised())
+                    .border_color(theme::border_strong())
+                    .text_color(theme::text())
+                    .hover(|s| {
+                        s.bg(theme::accent_soft())
+                            .border_color(theme::accent_border())
+                    })
+            })
+            .child(icons::icon(icons::HEART, 13.).text_color(theme::accent()))
+            .child("Support the project")
+            .on_click(cx.listener(|this, _, window, cx| {
+                if this.support_open {
+                    this.close_support(cx);
+                } else {
+                    this.open_support(window, cx);
+                }
+            }))
+    }
+
+    /// Compact floating modal with the Ko-fi link, a Copy link button, and Open in browser.
+    fn support_modal_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.support_open {
+            return None;
+        }
+        let shows = self.input_device.shows_focus();
+        let copied = self.support_copied;
+
+        let copy_btn = focus_ring_card_bordered(
+            div()
+                .id("support-copy")
+                .role(gpui::Role::Button)
+                .aria_label("Copy link")
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .min_h(px(theme::MIN_TARGET_H))
+                .px_3()
+                .py_1()
+                .rounded(px(theme::RADIUS_SM))
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .when(copied, |d| {
+                    d.bg(theme::ok_soft()).text_color(theme::ok())
+                })
+                .when(!copied, |d| {
+                    d.bg(theme::raised())
+                        .text_color(theme::text())
+                        .hover(|s| s.bg(theme::overlay()))
+                })
+                .child(
+                    icons::icon(if copied { icons::CHECK } else { icons::COPY }, 14.).text_color(
+                        if copied { theme::ok() } else { theme::muted() },
+                    ),
+                )
+                .child(if copied { "Copied!" } else { "Copy link" })
+                .on_click(cx.listener(|this, _, _, cx| this.copy_support_link(cx))),
+            shows && self.support_focus == 0,
+            if copied {
+                theme::ok_border()
+            } else {
+                theme::border_strong()
+            },
+        );
+
+        let open_focused = shows && self.support_focus == 1;
+        let open_btn = primary_button_icon(
+            "support-open-browser",
+            icons::EXTERNAL_LINK,
+            "Open in browser",
+            None,
+        )
+        .flex_1()
+        .border_1()
+        .border_color(if open_focused {
+            theme::text()
+        } else {
+            theme::accent()
+        })
+        .when(open_focused, |d| {
+            d.shadow(vec![
+                BoxShadow {
+                    color: theme::text().into(),
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(1.),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: theme::focus_glow().into(),
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(10.),
+                    spread_radius: px(2.),
+                    inset: false,
+                },
+            ])
+        })
+        .on_click(cx.listener(|this, _, _, cx| this.open_support_in_browser(cx)));
+
+        let card = div()
+            .id("support-dialog")
+            .role(gpui::Role::Dialog)
+            .aria_label("Support the project")
+            .w(px(420.))
+            .max_w_full()
+            .mx_4()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .rounded(px(theme::RADIUS_MD))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border_strong())
+            .shadow(vec![BoxShadow {
+                color: theme::shadow().into(),
+                offset: point(px(0.), px(16.)),
+                blur_radius: px(40.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .size(px(36.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(theme::accent_soft())
+                                    .border_1()
+                                    .border_color(theme::accent_border())
+                                    .child(
+                                        icons::icon(icons::HEART, 17.)
+                                            .text_color(theme::accent()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::text())
+                                            .child("Support the project"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::muted())
+                                            .child("Ko-fi · Free & open source"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("support-close")
+                            .role(gpui::Role::Button)
+                            .aria_label("Close")
+                            .size(px(28.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(theme::RADIUS_SM))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::overlay()))
+                            .child(icons::icon(icons::CLOSE, 14.).text_color(theme::muted()))
+                            .on_click(cx.listener(|this, _, _, cx| this.close_support(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme::muted())
+                    .child("If cm-rs helps you race on Linux, you can support ongoing development on Ko-fi."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py_2p5()
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(theme::input_bg())
+                    .border_1()
+                    .border_color(theme::border())
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text())
+                            .child(SUPPORT_URL),
+                    )
+                    .when(copied, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(theme::ok_soft())
+                                .border_1()
+                                .border_color(theme::ok_border())
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::ok())
+                                .child(icons::icon(icons::CHECK, 11.).text_color(theme::ok()))
+                                .child("Copied"),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .pt_1()
+                    .child(copy_btn)
+                    .child(open_btn),
+            );
+
+        Some(
+            div()
+                .id("support-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(theme::scrim())
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.close_support(cx)),
+                )
+                .child(card)
+                .into_any_element(),
         )
     }
 
@@ -3048,6 +3393,23 @@ impl CmApp {
         if self.game_running || !window.is_window_active() {
             return;
         }
+        if self.support_open {
+            match name {
+                "DPAD_LEFT" | "DPAD_UP" => self.support_focus = 0,
+                "DPAD_RIGHT" | "DPAD_DOWN" => self.support_focus = 1,
+                "A" => {
+                    if self.support_focus == 0 {
+                        self.copy_support_link(cx);
+                    } else {
+                        self.open_support_in_browser(cx);
+                    }
+                }
+                "B" => self.close_support(cx),
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
         if self.picker.is_some() {
             self.picker_press(name, window, cx);
             cx.notify();
@@ -3388,13 +3750,43 @@ impl CmApp {
             .when_some(self.pad_label(NavAction::TabNext), |d, lbl| {
                 d.child(pad_badge(lbl))
             })
-            .children(self.update_pill(cx))
+            .child(
+                div()
+                    .ml_auto()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .children(self.update_pill(cx))
+                    .child(self.support_button(cx)),
+            )
     }
 
     /// Unified 48 px bottom footer bar: navigation hints on the left, status + page CTAs on the right.
     fn footer_bar(&self, status: SharedString, status_err: bool, cx: &mut Context<Self>) -> Div {
         let dev = self.glyph_device();
         let h = |a: NavAction, text: &str| hint(dev.label(a), text);
+        if self.support_open {
+            let hints = vec![
+                hint(&format!("{} ↔", dev.label(NavAction::Left)), "Switch"),
+                h(NavAction::Confirm, "Select"),
+                h(NavAction::Back, "Close"),
+            ];
+            let status_el = (!status.is_empty()).then(|| {
+                div()
+                    .max_w(px(280.))
+                    .text_xs()
+                    .truncate()
+                    .text_color(if status_err {
+                        theme::error()
+                    } else {
+                        theme::muted()
+                    })
+                    .child(status)
+                    .into_any_element()
+            });
+            return hint_bar(hints, status_el);
+        }
         let mut hints = vec![
             h(NavAction::TabPrev, "Prev tab"),
             h(NavAction::TabNext, "Next tab"),
@@ -4271,6 +4663,19 @@ impl CmApp {
             return;
         }
         let key = e.keystroke.key.as_str();
+        if self.support_open {
+            let name = match key {
+                "left" | "up" => "DPAD_LEFT",
+                "right" | "down" => "DPAD_RIGHT",
+                "enter" | "space" => "A",
+                "escape" => "B",
+                _ => return,
+            };
+            self.input_device = InputDevice::Keyboard;
+            self.pad_press(name, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         // Typing into a Settings field or the embedded browser is not navigation; Esc hands focus back.
         if self.page == Page::Settings
             && [
@@ -7235,5 +7640,6 @@ impl Render for CmApp {
                     .bg(theme::bg())
                     .child(self.picker_sheet(cx))
             }))
+            .children(self.support_modal_overlay(cx))
     }
 }
