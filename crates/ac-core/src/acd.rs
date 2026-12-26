@@ -199,6 +199,36 @@ pub fn read(acd_path: &Path) -> Result<Vec<AcdEntry>> {
     read_bytes(&bytes, &key_source_for(acd_path))
 }
 
+/// Reads and decrypts a single named entry (case-insensitive) from `data.acd`,
+/// validating the archive structure without allocating or decrypting other entries.
+pub fn read_entry(acd_path: &Path, target_name: &str) -> Result<Option<Vec<u8>>> {
+    let bytes = fs::read(acd_path).with_context(|| format!("reading {}", acd_path.display()))?;
+    let key_source = key_source_for(acd_path);
+    let mut c = Cursor { bytes: &bytes, pos: 0 };
+    if bytes.len() >= 8 && c.i32()? == HEADER_MARKER {
+        c.i32()?;
+    } else {
+        c.pos = 0;
+    }
+
+    let mut found = None;
+    while c.pos < bytes.len() {
+        let name_len = c.i32()?;
+        ensure!(name_len >= 0, "negative entry name length in data.acd");
+        let name = String::from_utf8_lossy(c.take(name_len as usize)?);
+        let data_len = c.i32()?;
+        ensure!(data_len >= 0, "negative entry length in data.acd for {name}");
+        let raw = c.take(data_len as usize * 4)?;
+        if found.is_none() && name.eq_ignore_ascii_case(target_name) {
+            let key = derive_key(&key_source);
+            let mut data: Vec<u8> = raw.iter().step_by(4).copied().collect();
+            decrypt(&mut data, &key);
+            found = Some(data);
+        }
+    }
+    Ok(found)
+}
+
 /// Encodes entries in the headerless layout Content Manager writes.
 pub fn write_bytes(entries: &[AcdEntry], key_source: &str) -> Result<Vec<u8>> {
     let key = derive_key(key_source);

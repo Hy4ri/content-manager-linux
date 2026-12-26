@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use ac_core::content::{self, Car, TrackEntry, Weather};
 use ac_core::game_cfg::{self, GameConfig, Kind, Setting, Tab};
+use ac_core::health::{HealthReport, Severity};
 use ac_core::presets::{self, Preset};
 use ac_core::race::{self, Conditions, Mode, QuickDrive};
 use ac_core::settings::{PickerView, Settings};
@@ -41,8 +42,9 @@ use crate::text_input::TextInput;
 use crate::theme;
 use crate::widgets::{
     BadgeTone, SwitchSubTab, badge, button, button_icon, button_icon_pad, button_pad, car_badge,
-    check_pill, chip, danger_button, field, focus_ring, focus_ring_card, focus_ring_card_bordered,
-    group_card, group_header, h_scroller, hint, hint_bar, icon_button, pad_badge, panel, picture,
+    check_pill, chip, danger_button, field, filter_pill, focus_ring, focus_ring_card,
+    focus_ring_card_bordered, group_card, group_header, h_scroller, hint, hint_bar, icon_button,
+    pad_badge, panel, picture,
     primary_button_disabled, primary_button_icon, section_title, segmented, shorten_path,
     stat_tile, sub_tabs, track_map,
 };
@@ -490,6 +492,8 @@ pub struct CmApp {
     /// Currently connected controller (if any); decides inline controller button badges and hints.
     connected_pad: Option<PadKind>,
     car_brand: Option<String>,
+    car_issues_only: bool,
+    track_issues_only: bool,
     brand_menu_focus: Option<usize>,
     brand_menu_scroll: UniformListScrollHandle,
     tracks_view: Vec<usize>,
@@ -761,6 +765,8 @@ impl CmApp {
             input_device: InputDevice::default(),
             connected_pad: PadKind::from_env(),
             car_brand: None,
+            car_issues_only: false,
+            track_issues_only: false,
             brand_menu_focus: None,
             brand_menu_scroll: UniformListScrollHandle::new(),
             tracks_view: Vec::new(),
@@ -1291,6 +1297,7 @@ impl CmApp {
             .cars
             .iter()
             .position(|x| x.id == last.car_id)
+            .or_else(|| c.cars.iter().position(|x| !x.health.has_errors()))
             .or((!c.cars.is_empty()).then_some(0));
         self.skin = self
             .car
@@ -1300,6 +1307,7 @@ impl CmApp {
             .tracks
             .iter()
             .position(|t| t.track_id == last.track_id && t.layout.layout_id == last.layout_id)
+            .or_else(|| c.tracks.iter().position(|t| !t.layout.health.has_errors()))
             .or((!c.tracks.is_empty()).then_some(0));
         if !c.weather.iter().any(|w| w.id == self.weather_id)
             && let Some(w) = c.weather.first()
@@ -1325,9 +1333,10 @@ impl CmApp {
         let brand = self.car_brand.as_ref().map(|b| b.to_lowercase());
         let cars_view: Vec<_> = (0..self.content.cars.len())
             .filter(|&i| {
-                brand
-                    .as_deref()
-                    .is_none_or(|b| self.content.cars[i].brand_name().to_lowercase() == b)
+                (!self.car_issues_only || !self.content.cars[i].health.is_ok())
+                    && brand
+                        .as_deref()
+                        .is_none_or(|b| self.content.cars[i].brand_name().to_lowercase() == b)
                     && matches(&self.content.car_search[i], &car_q)
             })
             .collect();
@@ -1336,7 +1345,10 @@ impl CmApp {
         }
         self.cars_view = cars_view;
         self.tracks_view = (0..self.content.tracks.len())
-            .filter(|&i| matches(&self.content.track_search[i], &track_q))
+            .filter(|&i| {
+                (!self.track_issues_only || !self.content.tracks[i].layout.health.is_ok())
+                    && matches(&self.content.track_search[i], &track_q)
+            })
             .collect();
         self.cars_view.sort_by(|&a, &b| {
             self.car_sort.compare(
@@ -3527,17 +3539,33 @@ impl CmApp {
                 self.step_layout(if action == Some(NavAction::Left) { -1 } else { 1 });
             }
             Some(NavAction::Confirm) if self.page == Page::Cars => {
+                if self.car_issues_only {
+                    self.car_issues_only = false;
+                    self.refilter(cx);
+                }
                 self.open_picker(PickerKind::Car, window);
             }
             Some(NavAction::Confirm) if self.page == Page::Tracks => {
+                if self.track_issues_only {
+                    self.track_issues_only = false;
+                    self.refilter(cx);
+                }
                 self.open_picker(PickerKind::Track, window);
             }
             Some(NavAction::Search) if self.page == Page::Cars => {
+                if self.car_issues_only {
+                    self.car_issues_only = false;
+                    self.refilter(cx);
+                }
                 self.open_picker(PickerKind::Car, window);
                 let h = self.car_filter.read(cx).focus_handle(cx);
                 window.focus(&h, cx);
             }
             Some(NavAction::Search) if self.page == Page::Tracks => {
+                if self.track_issues_only {
+                    self.track_issues_only = false;
+                    self.refilter(cx);
+                }
                 self.open_picker(PickerKind::Track, window);
                 let h = self.track_filter.read(cx).focus_handle(cx);
                 window.focus(&h, cx);
@@ -4439,8 +4467,20 @@ impl CmApp {
             NavAction::Left => self.drive_adjust(row, -1, cx),
             NavAction::Right => self.drive_adjust(row, 1, cx),
             NavAction::Confirm => match row {
-                DriveRow::Car => self.open_picker(PickerKind::Car, window),
-                DriveRow::Track => self.open_picker(PickerKind::Track, window),
+                DriveRow::Car => {
+                    if self.car_issues_only {
+                        self.car_issues_only = false;
+                        self.refilter(cx);
+                    }
+                    self.open_picker(PickerKind::Car, window);
+                }
+                DriveRow::Track => {
+                    if self.track_issues_only {
+                        self.track_issues_only = false;
+                        self.refilter(cx);
+                    }
+                    self.open_picker(PickerKind::Track, window);
+                }
                 DriveRow::Mode | DriveRow::Penalties => self.drive_adjust(row, 1, cx),
                 DriveRow::Weather => self.open_weather_menu(),
                 _ => {}
@@ -5334,10 +5374,21 @@ impl CmApp {
                         .min_w_0()
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme::faint())
-                                .child("CAR"),
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::faint())
+                                        .child("CAR"),
+                                )
+                                .when_some(
+                                    car.filter(|c| c.health.has_errors())
+                                        .and_then(|c| c.health.short_label()),
+                                    |d, lbl| d.child(badge(lbl, BadgeTone::Warn)),
+                                ),
                         )
                         .child(
                             div()
@@ -5359,6 +5410,10 @@ impl CmApp {
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.drive_focus = 0;
+                        if this.car_issues_only {
+                            this.car_issues_only = false;
+                            this.refilter(cx);
+                        }
                         this.open_picker(PickerKind::Car, window);
                         cx.notify();
                     })),
@@ -5435,10 +5490,22 @@ impl CmApp {
                 .gap_0p5()
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme::faint())
-                        .child("TRACK"),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::faint())
+                                .child("TRACK"),
+                        )
+                        .when_some(
+                            track
+                                .filter(|t| t.layout.health.has_errors())
+                                .and_then(|t| t.layout.health.short_label()),
+                            |d, lbl| d.child(badge(lbl, BadgeTone::Warn)),
+                        ),
                 )
                 .child(
                     div()
@@ -5466,6 +5533,10 @@ impl CmApp {
             )
             .on_click(cx.listener(|this, _, window, cx| {
                 this.drive_focus = 1;
+                if this.track_issues_only {
+                    this.track_issues_only = false;
+                    this.refilter(cx);
+                }
                 this.open_picker(PickerKind::Track, window);
                 cx.notify();
             })),
@@ -5652,12 +5723,12 @@ impl CmApp {
             && self.picker_focus == pos;
         // Tracks overlay their map and layout count: sibling layouts often share one preview image.
         let mut overlay: Option<(Option<Arc<ac_core::ai_line::RacingLine>>, Option<PathBuf>, usize)> = None;
-        let (ix, title, sub, image, current) = match kind {
+        let (ix, title, sub, image, current, health) = match kind {
             PickerKind::Car => {
                 let ix = self.cars_view[pos];
                 let c = &self.content.cars[ix];
                 let sub = [c.brand.clone(), c.class.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-                (ix, c.name.clone(), sub, c.preview().map(|p| p.to_path_buf()), self.car == Some(ix))
+                (ix, c.name.clone(), sub, c.preview().map(|p| p.to_path_buf()), self.car == Some(ix), &c.health)
             }
             PickerKind::Track => {
                 let ix = self.tracks_view[pos];
@@ -5670,14 +5741,40 @@ impl CmApp {
                     .join(" · ");
                 let layouts = self.content.tracks.iter().filter(|e| e.track_id == t.track_id).count();
                 overlay = Some((t.layout.racing_line.clone(), t.layout.outline.clone(), layouts));
-                (ix, t.layout.name.clone(), sub, t.layout.preview.clone().or_else(|| t.layout.outline.clone()), self.track == Some(ix))
+                (ix, t.layout.name.clone(), sub, t.layout.preview.clone().or_else(|| t.layout.outline.clone()), self.track == Some(ix), &t.layout.health)
             }
         };
+        let health_pill = health.short_label().map(|lbl| (lbl, health.has_errors()));
         let map_side = (layout.img_h * 0.42).clamp(48., 88.);
         let media = div()
             .relative()
             .w_full()
             .child(picture(image, layout.img_h).w_full())
+            .when_some(health_pill, |d, (lbl, is_err)| {
+                d.child(
+                    div()
+                        .absolute()
+                        .right(px(6.))
+                        .top(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(theme::scrim())
+                        .border_1()
+                        .border_color(if is_err { theme::error_border() } else { theme::border() })
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if is_err { theme::error() } else { theme::text() })
+                        .child(
+                            icons::icon(icons::ALERT, 11.)
+                                .text_color(if is_err { theme::error() } else { theme::muted() }),
+                        )
+                        .child(lbl),
+                )
+            })
             .when_some(overlay, |d, (line, outline, layouts)| {
                 d.when(line.is_some() || outline.is_some(), |d| {
                     d.child(
@@ -5864,13 +5961,25 @@ impl CmApp {
                                 })
                                 .child(
                                     div()
-                                        .flex_1()
                                         .min_w_0()
                                         .text_base()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .truncate()
                                         .child(c.name.clone()),
-                                ),
+                                )
+                                .when_some(c.health.short_label(), |d, lbl| {
+                                    d.child(
+                                        badge(
+                                            lbl,
+                                            if c.health.has_errors() {
+                                                BadgeTone::Warn
+                                            } else {
+                                                BadgeTone::Neutral
+                                            },
+                                        )
+                                        .flex_shrink_0(),
+                                    )
+                                }),
                         )
                         .when(!meta.is_empty(), |d| {
                             d.child(
@@ -5951,10 +6060,31 @@ impl CmApp {
                         .gap_1()
                         .child(
                             div()
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .truncate()
-                                .child(l.name.clone()),
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .truncate()
+                                        .child(l.name.clone()),
+                                )
+                                .when_some(l.health.short_label(), |d, lbl| {
+                                    d.child(
+                                        badge(
+                                            lbl,
+                                            if l.health.has_errors() {
+                                                BadgeTone::Warn
+                                            } else {
+                                                BadgeTone::Neutral
+                                            },
+                                        )
+                                        .flex_shrink_0(),
+                                    )
+                                }),
                         )
                         .child(
                             div()
@@ -6381,12 +6511,43 @@ impl CmApp {
                 self.track_sort_desc,
             )
         };
+        let issues_only = if cars { self.car_issues_only } else { self.track_issues_only };
         let len = self.picker_view().len();
         let active_view = self.active_picker_view();
         let layout = self.active_picker_layout();
         let cols = layout.cols.max(1);
         let body: gpui::AnyElement = if len == 0 {
-            div().flex_1().flex().items_center().justify_center().text_color(theme::muted()).child("No matches").into_any_element()
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .text_color(theme::muted())
+                .child(if issues_only {
+                    if cars {
+                        "No cars with issues"
+                    } else {
+                        "No tracks with issues"
+                    }
+                } else {
+                    "No matches"
+                })
+                .when(issues_only, |d| {
+                    d.child(button("pick-clear-issues", "Show all").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if cars {
+                                this.car_issues_only = false;
+                            } else {
+                                this.track_issues_only = false;
+                            }
+                            this.refilter(cx);
+                            this.picker_focus = 0;
+                        },
+                    )))
+                })
+                .into_any_element()
         } else {
             uniform_list(
                 ("picker-items", active_view.id()),
@@ -6454,6 +6615,11 @@ impl CmApp {
             }
             h
         };
+        let issue_count = if cars {
+            self.content.cars.iter().filter(|c| !c.health.is_ok()).count()
+        } else {
+            self.content.tracks.iter().filter(|t| !t.layout.health.is_ok()).count()
+        };
         div()
             .relative()
             .size_full()
@@ -6473,6 +6639,25 @@ impl CmApp {
                     .child(div().w(px(320.)).flex().child(grow_input(filter)))
                     .child(div().text_sm().text_color(theme::muted()).child(counter))
                     .child(div().flex_1())
+                    .when(issue_count > 0 || issues_only, |d| {
+                        d.child(
+                            filter_pill(
+                                "pick-issues",
+                                format!("Issues ({issue_count})"),
+                                issues_only,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if cars {
+                                    this.car_issues_only = !this.car_issues_only;
+                                } else {
+                                    this.track_issues_only = !this.track_issues_only;
+                                }
+                                this.refilter(cx);
+                                this.picker_focus = 0;
+                                this.picker_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                            })),
+                        )
+                    })
                     .child(
                         div()
                             .relative()
@@ -6690,6 +6875,76 @@ impl CmApp {
             )
     }
 
+    fn health_card(report: &HealthReport) -> Div {
+        let has_err = report.has_errors();
+        let tone = if has_err { BadgeTone::Warn } else { BadgeTone::Neutral };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(px(theme::RADIUS_SM))
+            .bg(if has_err { theme::error_soft() } else { theme::raised() })
+            .border_1()
+            .border_color(if has_err { theme::error_border() } else { theme::border() })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if has_err { theme::error() } else { theme::text() })
+                            .child(
+                                icons::icon(icons::ALERT, 13.)
+                                    .text_color(if has_err { theme::error() } else { theme::muted() }),
+                            )
+                            .child("MISSING ITEMS"),
+                    )
+                    .child(badge(report.summary(), tone)),
+            )
+            .children(report.issues.iter().map(|issue| {
+                let is_err = issue.severity == Severity::Error;
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        badge(
+                            issue.severity.label(),
+                            if is_err { BadgeTone::Warn } else { BadgeTone::Neutral },
+                        )
+                        .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text())
+                                    .child(issue.item.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_color(theme::muted())
+                                    .child(issue.detail.clone()),
+                            ),
+                    )
+            }))
+    }
+
     fn cars_page(&self, geo: DetailGeometry, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(car) = self.selected_car() else {
             return div()
@@ -6702,9 +6957,25 @@ impl CmApp {
                 .into_any_element();
         };
         let dir = car.dir.clone();
+        let car_issues = self.content.cars.iter().filter(|c| !c.health.is_ok()).count();
         let actions = div()
             .child(self.sub_tabs_control(cx))
             .child(div().w(px(1.)).h(px(20.)).mx_1().bg(theme::divider()))
+            .when(car_issues > 0, |d| {
+                d.child(
+                    filter_pill(
+                        "garage-issues",
+                        format!("Issues ({car_issues})"),
+                        self.car_issues_only,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.car_issues_only = true;
+                        this.refilter(cx);
+                        this.open_picker(PickerKind::Car, window);
+                        cx.notify();
+                    })),
+                )
+            })
             .child(
                 button_icon_pad(
                     "garage-change",
@@ -6713,6 +6984,10 @@ impl CmApp {
                     self.pad_label(NavAction::Confirm),
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
+                    if this.car_issues_only {
+                        this.car_issues_only = false;
+                        this.refilter(cx);
+                    }
                     this.open_picker(PickerKind::Car, window);
                     cx.notify();
                 })),
@@ -6787,6 +7062,9 @@ impl CmApp {
         let media = Self::detail_media(geo, hero, strip);
 
         let mut side = Self::detail_side("car-side", geo);
+        if !car.health.is_ok() {
+            side = side.child(Self::health_card(&car.health));
+        }
         if !car.specs.is_empty() {
             side = side.child(section_title("Specs")).child(
                 div().grid().grid_cols(if geo.side_w >= 520. { 3 } else { 2 }).gap_2().children(
@@ -6815,18 +7093,6 @@ impl CmApp {
             .when(!car.tags.is_empty(), |d| d.child(tag_list(&car.tags)))
             .when_some(car.description.clone(), |d, desc| {
                 d.child(section_title("About")).child(div().text_sm().text_color(theme::muted()).child(desc))
-            })
-            .when_some(car.ui_error.clone(), |d, err| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .text_sm()
-                        .text_color(theme::error())
-                        .child(icons::icon(icons::ALERT, 14.).text_color(theme::error()))
-                        .child(format!("ui_car.json: {err}")),
-                )
             });
 
         div()
@@ -6849,7 +7115,23 @@ impl CmApp {
         };
         let l = &t.layout;
         let dir = self.ac_root.as_ref().map(|r| r.join("content").join("tracks").join(&t.track_id));
+        let track_issues = self.content.tracks.iter().filter(|e| !e.layout.health.is_ok()).count();
         let actions = div()
+            .when(track_issues > 0, |d| {
+                d.child(
+                    filter_pill(
+                        "tracks-issues",
+                        format!("Issues ({track_issues})"),
+                        self.track_issues_only,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.track_issues_only = true;
+                        this.refilter(cx);
+                        this.open_picker(PickerKind::Track, window);
+                        cx.notify();
+                    })),
+                )
+            })
             .child(
                 button_icon_pad(
                     "tracks-change",
@@ -6858,6 +7140,10 @@ impl CmApp {
                     self.pad_label(NavAction::Confirm),
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
+                    if this.track_issues_only {
+                        this.track_issues_only = false;
+                        this.refilter(cx);
+                    }
                     this.open_picker(PickerKind::Track, window);
                     cx.notify();
                 })),
@@ -6945,6 +7231,7 @@ impl CmApp {
         }
         info = info.child(field("Folder", t.key()));
         let side = Self::detail_side("track-side", geo)
+            .when(!l.health.is_ok(), |d| d.child(Self::health_card(&l.health)))
             .child(picture(l.preview.clone(), photo_h).w_full())
             .child(tiles)
             .child(section_title("Details"))
