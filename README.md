@@ -2,7 +2,7 @@
 
 A native Linux Content Manager for Assetto Corsa, built in Rust with [GPUI](https://gpui.rs). Launches `acs.exe` through Proton with Steam runtime integration, Custom Shaders Patch (CSP) support, and controller-first navigation.
 
-**Includes:** Quick Drive (with time-of-day slider and weather picker), Garage & `data.acd` pack/unpack, Track layouts & track picker, Career & Special Events, Online server browser with favourites and password servers, embedded Mod Browser + `.zip`/`.7z`/`.rar` installer & Installed Mods manager, Game & CSP settings, controller-first navigation with inline badges, launch update checks, and a CLI.
+**Includes:** Quick Drive (Practice, Hotlap, Track Day, Race, Weekend, Drift, Drag, custom AI grids, 24h CSP time & WeatherFX, saved presets), Garage (`data.acd` pack/unpack, car setups manager), Tracks & layout/track pickers with content health checks, Career & Special Events, Online server browser (extended info, booking, missing-content links, `acmanager://` invites, favourites, nicknames & saved filters, password servers), Replays manager, results history & Personal Bests leaderboard, embedded Mod Browser + `.zip`/`.7z`/`.rar`/`.ini` installer (cars, tracks, skins, PP filters, apps, weather, sounds), Installed Mods & Python/Lua Apps managers, Game & CSP settings, Proton/CSP Doctor with online CSP installer & rollback, Discord Rich Presence, controller-first navigation with inline badges, launch update checks, and a CLI.
 
 ![Quick Drive](docs/screenshots/quick-drive.png)
 
@@ -16,17 +16,25 @@ A native Linux Content Manager for Assetto Corsa, built in Rust with [GPUI](http
 | :---: | :---: |
 | ![Tracks](docs/screenshots/tracks.png) | ![Track Picker](docs/screenshots/track-picker.png) |
 
-| Car Picker (gamepad friendly) | Game Settings |
+| Car Picker (gamepad friendly) | Car Setups |
 | :---: | :---: |
-| ![Picker](docs/screenshots/picker.png) | ![Game Settings](docs/screenshots/game-settings.png) |
+| ![Picker](docs/screenshots/picker.png) | ![Car Setups](docs/screenshots/setups.png) |
+
+| Replays | Personal Bests |
+| :---: | :---: |
+| ![Replays](docs/screenshots/replays.png) | ![Personal Bests](docs/screenshots/personal-bests.png) |
 
 | Career Mode | Special Events |
 | :---: | :---: |
 | ![Career](docs/screenshots/career.png) | ![Special Events](docs/screenshots/special-events.png) |
 
-| Custom Shaders Patch (CSP) Settings | Installed Mods Manager |
+| Custom Shaders Patch (CSP) Settings | Game Settings |
 | :---: | :---: |
-| ![CSP Settings](docs/screenshots/csp-settings.png) | ![Installed Mods](docs/screenshots/installed-mods.png) |
+| ![CSP Settings](docs/screenshots/csp-settings.png) | ![Game Settings](docs/screenshots/game-settings.png) |
+
+| Installed Mods | Python & Lua Apps |
+| :---: | :---: |
+| ![Installed Mods](docs/screenshots/installed-mods.png) | ![Apps](docs/screenshots/apps.png) |
 
 ---
 
@@ -115,35 +123,40 @@ cargo build --release -p cm-app
 - **Steam runtime (`steam-run`)**: Required on NixOS. When `steam-run` is on `PATH`, `cm-rs` wraps Proton inside it and strips the app's own library paths so they do not leak into the game.
 - **Gamepad input**: Assetto Corsa reads gamepads over XInput (`INPUT_METHOD=X360`). When `cm-rs` finds a valid `libSDL2-2.0.so.0` (from SteamLinuxRuntime or system libs), it exposes it to Wine and sets `PROTON_USE_SDL=1` and `PROTON_EMULATE_STEAMINPUT=1` (configurable in **Settings > App** or `[proton_input]` in `settings.toml`). `PROTON_DISABLE_HIDRAW` is set for Sony/Switch controllers unless already set in your environment. Explicit environment variables always take precedence. (`PROTON_USE_SDL` and `PROTON_EMULATE_STEAMINPUT` are supported by CachyOS Proton and GE-Proton; stock Valve Proton ignores them.)
 - **CSP `dwrite` override**: When `dwrite.dll` is present in your Assetto Corsa folder, `cm-rs` automatically appends `dwrite=n,b` to `WINEDLLOVERRIDES` while keeping any overrides you already set.
+- **Proton & CSP Doctor**: Open **Settings > App** to check your Proton prefix, fonts, `dwrite.dll`, and `dbghelp.dll` setup, or fetch, install, and roll back CSP versions with backup snapshots.
 - **CSP 0.2.11 on Proton 10/11**:
   - *`dbghelp` startup crash*: Wine's builtin `dbghelp` can fail with `Failed to patch Assetto Corsa`. `cm-rs` does not bundle a third-party `dbghelp` shim, but if you place a local `dbghelp.dll` proxy (regular file, not a symlink) alongside `dbghelp_wine.dll` and `acs.publics.tsv` in `pfx/drive_c/windows/system32`, `cm-rs` detects it and appends `dbghelp=n,b` to `WINEDLLOVERRIDES`.
   - *Missing fonts*: CSP expects `Verdana` and `Segoe UI` in `pfx/drive_c/windows/Fonts`. If it exits with a missing-font error, install Microsoft Core Fonts into the prefix (e.g. `winetricks corefonts`) and copy any remaining TTFs from Assetto Corsa's `content/fonts` folder.
 
 ## Online
 
-- **Servers** lists every server in the Kunos lobby with live ping. "Show only" filters (installed content, with drivers, free slots, no password) and the sortable column headers (ping, server, track, drivers; press again to reverse) work on a controller; text search is keyboard-only (`/`). The last list is kept in `~/.cache/cm-rs/lobby.json`, so the tab opens at once while a fresh list downloads.
+- **Servers** lists every server in the Kunos lobby with live ping. "Show only" filters (installed content, with drivers, free slots, no password, pickup only, extended info) and the sortable column headers (ping, server, track, drivers; press again to reverse) work on a controller; text search is keyboard-only (`/`). The last list is kept in `~/.cache/cm-rs/lobby.json`, so the tab opens at once while a fresh list downloads.
 - Opening a server shows its track, session, conditions and cars with free slots, as cards or as a **Details** table with each car's power, torque, weight, power/weight, top speed and 0–100. Missing cars or tracks are marked, and Join stays disabled with the reason shown until the server can be joined.
 - **Password servers**: type the password on the server page. It is kept in memory until `cm-rs` closes, never saved, and cleared from `race.ini` when the session ends.
-- **Favourites** (the ☆ on a row, or `X`) and **Recent** are stored in `~/.config/cm-rs/online.toml`. **Add server** takes a `host:port` (the server's HTTP port) for servers that are not in the lobby.
+- **Favourites** (the ☆ on a row, or `X`), **Recent**, custom server nicknames, and saved filters are stored in `~/.config/cm-rs/online.toml`. **Add server** takes a `host:port` (the server's HTTP port) for servers that are not in the lobby.
 - Steam must be running and signed in: servers identify drivers by their Steam account.
 - After the game closes, `cm-rs` reads the game's log and says why a join failed (wrong password, no free slot, server unreachable, or the server's own reason).
-- Not supported yet: booking servers and Content Manager's extended server list.
+- **Extended info, booking & `acmanager://` links**: Servers advertising Content Manager extended info show extra details and download links for missing cars or tracks (clickable to open in the Mod Browser). Booking servers can be booked and cancelled from the server page during booking windows. Passing an `acmanager://` invite or mod link opens the target server or download in `cm-rs` (or forwards it to a running instance); encrypted `password=` links still prompt for the password manually.
 
 ---
 
 ## Config & CLI
 
-Config lives in `~/.config/cm-rs/settings.toml` (AC root, Proton path, and last Quick Drive session).
+Config lives in `~/.config/cm-rs/settings.toml` (AC root, Proton path, Discord RPC, and last Quick Drive session).
 
 ```sh
-cm-rs where                                            # show detected Steam/AC/Proton paths
-cm-rs list cars|tracks|events                          # list installed content
-cm-rs acd unpack <car>/data.acd                        # unpack car data.acd
-cm-rs acd pack <car>/data                              # pack data/ back to data.acd
-cm-rs install mod-package.zip                          # install .zip, .7z, or .rar mod
-cm-rs online list [count]                              # busiest lobby servers with ping
-cm-rs online info <host:http_port>                     # one server: session, cars, free slots
-cm-rs online join <host:http_port> <car> [password]    # join with your Drive settings
+cm-rs where                                              # show detected Steam/AC/Proton paths
+cm-rs list cars|tracks|events|apps|pbs [ac_root]         # list content, apps, or personal bests
+cm-rs check [cars|tracks] [ac_root]                      # detect missing items in cars/tracks
+cm-rs acd unpack <car>/data.acd                          # unpack car data.acd
+cm-rs acd pack <car>/data                                # pack data/ back to data.acd
+cm-rs install <mod.zip|7z|rar|ini> [ac_root]             # install cars, tracks, skins, PP filters, apps, weather, or sounds
+cm-rs apps enable|disable <id> [ac_root]                 # toggle a Python or Lua app
+cm-rs csp list|info|install|backups|rollback             # inspect, install, or roll back CSP
+cm-rs online list [count]                                # busiest lobby servers with ping
+cm-rs online info <host:http_port>                       # one server: session, cars, free slots
+cm-rs online join <host:http_port> <car> [password]      # join with your Drive settings
+cm-rs uri <acmanager://...>                              # parse an acmanager:// invite or mod link
 ```
 
 ---
