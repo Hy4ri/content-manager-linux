@@ -10,7 +10,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::ini::IniFile;
 use crate::paths;
+use crate::setups::SetupEntry;
 
 const MAX_HISTORY: usize = 500;
 
@@ -61,8 +63,409 @@ pub fn race_out_mtime(ac_root: &Path) -> Option<SystemTime> {
     fs::metadata(race_out_path(ac_root)?).ok()?.modified().ok()
 }
 
+/// `<Documents>/Assetto Corsa/personalbest.ini` written by Assetto Corsa.
+pub fn personal_best_ini_path(ac_root: &Path) -> Option<PathBuf> {
+    Some(paths::documents_ac_dir(ac_root)?.join("personalbest.ini"))
+}
+
+pub fn normalize_car_key(car: &str) -> String {
+    car.trim().to_ascii_lowercase()
+}
+
+pub fn normalize_track_key(track: &str) -> String {
+    track.trim().replace('/', "-").to_ascii_lowercase()
+}
+
 fn pb_key(car: &str, track: &str) -> String {
-    format!("{}|{}", car.trim().to_ascii_lowercase(), track.trim().to_ascii_lowercase())
+    format!("{}|{}", normalize_car_key(car), normalize_track_key(track))
+}
+
+fn parse_positive_ms(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Ok(ms) = trimmed.parse::<u64>() {
+        return (ms > 0).then_some(ms);
+    }
+    let f = trimmed.parse::<f64>().ok()?;
+    if !f.is_finite() || f <= 0.0 {
+        return None;
+    }
+    let ms = f.round() as u64;
+    (ms > 0).then_some(ms)
+}
+
+fn parse_ini_timestamp_secs(raw: &str) -> u64 {
+    let trimmed = raw.trim();
+    let val = if let Ok(v) = trimmed.parse::<u64>() {
+        v
+    } else if let Ok(f) = trimmed.parse::<f64>() {
+        if f.is_finite() && f > 0.0 {
+            f.round() as u64
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    // AC's stock launcher writes JS Date.now() milliseconds; normalize to Unix seconds.
+    if val >= 10_000_000_000 {
+        val / 1000
+    } else {
+        val
+    }
+}
+
+/// Parse Assetto Corsa's `personalbest.ini` (`[CAR@TRACK]` sections with `TIME` and `DATE`).
+pub fn parse_personal_best_ini(text: &str) -> Vec<PersonalBest> {
+    let ini = IniFile::parse(text);
+    let mut dedup: BTreeMap<String, PersonalBest> = BTreeMap::new();
+
+    for section in ini.sections() {
+        let Some((raw_car, raw_track)) = section.name.split_once('@') else {
+            continue;
+        };
+        if raw_track.contains('@') {
+            continue;
+        }
+        let car = normalize_car_key(raw_car);
+        let track = normalize_track_key(raw_track);
+        if car.is_empty() || track.is_empty() {
+            continue;
+        }
+        let mut best_lap_ms = None;
+        let mut timestamp = 0u64;
+        for (k, v) in section.entries() {
+            if k.eq_ignore_ascii_case("time") {
+                best_lap_ms = parse_positive_ms(v);
+            } else if k.eq_ignore_ascii_case("date") {
+                timestamp = parse_ini_timestamp_secs(v);
+            }
+        }
+        let Some(ms) = best_lap_ms else {
+            continue;
+        };
+        let key = pb_key(&car, &track);
+        let replace = match dedup.get(&key) {
+            Some(cur) => ms < cur.best_lap_ms || (ms == cur.best_lap_ms && timestamp > cur.timestamp),
+            None => true,
+        };
+        if replace {
+            dedup.insert(
+                key,
+                PersonalBest {
+                    car,
+                    track,
+                    best_lap_ms: ms,
+                    timestamp,
+                    source: "personalbest_ini".into(),
+                },
+            );
+        }
+    }
+
+    dedup.into_values().collect()
+}
+
+/// Load Assetto Corsa's `personalbest.ini` if present. Missing files return an empty list.
+pub fn load_personal_best_ini(ac_root: &Path) -> Result<Vec<PersonalBest>> {
+    let Some(path) = personal_best_ini_path(ac_root) else {
+        return Ok(Vec::new());
+    };
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    Ok(parse_personal_best_ini(&String::from_utf8_lossy(&bytes)))
+}
+
+/// Where a merged personal best entry originated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PbOrigin {
+    PersonalBestIni,
+    ResultsHistory,
+    Both,
+}
+
+/// One merged `(car, track)` personal best record across `personalbest.ini` and cm-rs history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedPersonalBest {
+    pub car: String,
+    pub track: String,
+    pub best_lap_ms: u64,
+    pub timestamp: u64,
+    pub source: String,
+    pub origin: PbOrigin,
+    pub sessions_count: u32,
+    pub ini_best_ms: Option<u64>,
+    pub history_best_ms: Option<u64>,
+}
+
+/// Merged personal bests and per-track leader times.
+#[derive(Debug, Clone, Default)]
+pub struct MergedPersonalBests {
+    pub entries: Vec<MergedPersonalBest>,
+    /// Fastest lap time in ms per normalized track key (`normalize_track_key`).
+    pub track_records: BTreeMap<String, u64>,
+    pub ini_count: usize,
+    pub history_count: usize,
+    pub ini_path: Option<PathBuf>,
+    pub ini_error: Option<String>,
+}
+
+impl MergedPersonalBests {
+    pub fn track_record_ms(&self, track: &str) -> Option<u64> {
+        self.track_records.get(&normalize_track_key(track)).copied()
+    }
+
+    pub fn delta_to_track_best(&self, track: &str, lap_ms: u64) -> Option<u64> {
+        let best = self.track_record_ms(track)?;
+        Some(lap_ms.saturating_sub(best))
+    }
+
+    pub fn combo_pb_ms(&self, car: &str, track: &str) -> Option<u64> {
+        let c = normalize_car_key(car);
+        let t = normalize_track_key(track);
+        self.entries
+            .iter()
+            .find(|e| normalize_car_key(&e.car) == c && normalize_track_key(&e.track) == t)
+            .map(|e| e.best_lap_ms)
+    }
+}
+
+/// Merge `ResultsStore` (saved PBs + session history) with entries parsed from `personalbest.ini`.
+pub fn merge_personal_bests(
+    store: &ResultsStore,
+    ini_pbs: &[PersonalBest],
+) -> MergedPersonalBests {
+    struct Accum {
+        car: String,
+        track: String,
+        ini_best: Option<(u64, u64)>,
+        hist_best: Option<(u64, u64, String)>,
+        sessions_count: u32,
+    }
+
+    let mut map: BTreeMap<String, Accum> = BTreeMap::new();
+
+    for pb in store.personal_bests.values() {
+        if pb.best_lap_ms == 0 || pb.car.trim().is_empty() || pb.track.trim().is_empty() {
+            continue;
+        }
+        let key = pb_key(&pb.car, &pb.track);
+        let entry = map.entry(key).or_insert_with(|| Accum {
+            car: pb.car.trim().to_owned(),
+            track: normalize_track_key(&pb.track),
+            ini_best: None,
+            hist_best: None,
+            sessions_count: 0,
+        });
+        let replace = match &entry.hist_best {
+            Some((cur_ms, cur_ts, _)) => {
+                pb.best_lap_ms < *cur_ms || (pb.best_lap_ms == *cur_ms && pb.timestamp > *cur_ts)
+            }
+            None => true,
+        };
+        if replace {
+            entry.hist_best = Some((pb.best_lap_ms, pb.timestamp, pb.source.clone()));
+        }
+    }
+
+    for sess in &store.history {
+        if sess.car.trim().is_empty() || sess.track.trim().is_empty() {
+            continue;
+        }
+        let key = pb_key(&sess.car, &sess.track);
+        if let Some(ms) = sess.best_lap_ms.filter(|&m| m > 0) {
+            let entry = map.entry(key).or_insert_with(|| Accum {
+                car: sess.car.trim().to_owned(),
+                track: normalize_track_key(&sess.track),
+                ini_best: None,
+                hist_best: None,
+                sessions_count: 0,
+            });
+            entry.sessions_count = entry.sessions_count.saturating_add(1);
+            let replace = match &entry.hist_best {
+                Some((cur_ms, cur_ts, _)) => {
+                    ms < *cur_ms || (ms == *cur_ms && sess.timestamp > *cur_ts)
+                }
+                None => true,
+            };
+            if replace {
+                entry.hist_best = Some((ms, sess.timestamp, sess.source.clone()));
+            }
+        } else if let Some(entry) = map.get_mut(&key) {
+            entry.sessions_count = entry.sessions_count.saturating_add(1);
+        }
+    }
+
+    let mut ini_count = 0usize;
+    for pb in ini_pbs {
+        if pb.best_lap_ms == 0 || pb.car.trim().is_empty() || pb.track.trim().is_empty() {
+            continue;
+        }
+        ini_count += 1;
+        let key = pb_key(&pb.car, &pb.track);
+        let entry = map.entry(key).or_insert_with(|| Accum {
+            car: pb.car.trim().to_owned(),
+            track: normalize_track_key(&pb.track),
+            ini_best: None,
+            hist_best: None,
+            sessions_count: 0,
+        });
+        let replace = match entry.ini_best {
+            Some((cur_ms, cur_ts)) => {
+                pb.best_lap_ms < cur_ms || (pb.best_lap_ms == cur_ms && pb.timestamp > cur_ts)
+            }
+            None => true,
+        };
+        if replace {
+            entry.ini_best = Some((pb.best_lap_ms, pb.timestamp));
+        }
+    }
+
+    let mut entries = Vec::with_capacity(map.len());
+    let mut track_records: BTreeMap<String, u64> = BTreeMap::new();
+    let mut history_count = 0usize;
+
+    for acc in map.into_values() {
+        let (best_lap_ms, timestamp, source, origin) = match (&acc.ini_best, &acc.hist_best) {
+            (Some((ini_ms, ini_ts)), Some((hist_ms, hist_ts, hist_src))) => {
+                history_count += 1;
+                if ini_ms < hist_ms {
+                    (*ini_ms, *ini_ts, "personalbest_ini".to_owned(), PbOrigin::Both)
+                } else if hist_ms < ini_ms {
+                    (*hist_ms, *hist_ts, hist_src.clone(), PbOrigin::Both)
+                } else {
+                    let ts = (*hist_ts).max(*ini_ts);
+                    let src = if hist_src.is_empty() {
+                        "personalbest_ini".to_owned()
+                    } else {
+                        hist_src.clone()
+                    };
+                    (*hist_ms, ts, src, PbOrigin::Both)
+                }
+            }
+            (Some((ini_ms, ini_ts)), None) => {
+                (*ini_ms, *ini_ts, "personalbest_ini".to_owned(), PbOrigin::PersonalBestIni)
+            }
+            (None, Some((hist_ms, hist_ts, hist_src))) => {
+                history_count += 1;
+                (*hist_ms, *hist_ts, hist_src.clone(), PbOrigin::ResultsHistory)
+            }
+            (None, None) => continue,
+        };
+
+        let track_key = normalize_track_key(&acc.track);
+        track_records
+            .entry(track_key)
+            .and_modify(|cur| *cur = (*cur).min(best_lap_ms))
+            .or_insert(best_lap_ms);
+
+        entries.push(MergedPersonalBest {
+            car: acc.car,
+            track: acc.track,
+            best_lap_ms,
+            timestamp,
+            source,
+            origin,
+            sessions_count: acc.sessions_count,
+            ini_best_ms: acc.ini_best.map(|(ms, _)| ms),
+            history_best_ms: acc.hist_best.map(|(ms, _, _)| ms),
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        normalize_track_key(&a.track)
+            .cmp(&normalize_track_key(&b.track))
+            .then_with(|| a.best_lap_ms.cmp(&b.best_lap_ms))
+            .then_with(|| normalize_car_key(&a.car).cmp(&normalize_car_key(&b.car)))
+    });
+
+    MergedPersonalBests {
+        entries,
+        track_records,
+        ini_count,
+        history_count,
+        ini_path: None,
+        ini_error: None,
+    }
+}
+
+/// Load `personalbest.ini` (when `ac_root` is provided) and merge it with `store`.
+pub fn load_merged_personal_bests(
+    store: &ResultsStore,
+    ac_root: Option<&Path>,
+) -> MergedPersonalBests {
+    let ini_path = ac_root.and_then(personal_best_ini_path);
+    let (ini_pbs, ini_error) = match ac_root {
+        Some(root) => match load_personal_best_ini(root) {
+            Ok(list) => (list, None),
+            Err(e) => (Vec::new(), Some(format!("{e:#}"))),
+        },
+        None => (Vec::new(), None),
+    };
+    let mut merged = merge_personal_bests(store, &ini_pbs);
+    merged.ini_path = ini_path;
+    merged.ini_error = ini_error;
+    merged
+}
+
+/// How closely a setup file matches a `(car, track)` combo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupMatchKind {
+    TrackSpecific,
+    Generic,
+}
+
+/// Returns whether `setup` applies to `(car_id, track_id)`.
+/// `resolved_base_track` is the installed track folder ID when known (e.g.
+/// `"ks_black_cat_county"` for `"ks_black_cat_county-layout_int"`).
+pub fn setup_match_kind(
+    setup: &SetupEntry,
+    car_id: &str,
+    track_id: &str,
+    resolved_base_track: Option<&str>,
+) -> Option<SetupMatchKind> {
+    if !setup.car_id.eq_ignore_ascii_case(car_id.trim()) {
+        return None;
+    }
+    if setup.is_generic() {
+        return Some(SetupMatchKind::Generic);
+    }
+    let setup_track = setup.track_id.trim().to_ascii_lowercase();
+    if let Some(base) = resolved_base_track
+        && setup_track == base.trim().to_ascii_lowercase()
+    {
+        return Some(SetupMatchKind::TrackSpecific);
+    }
+    let pb_track = normalize_track_key(track_id);
+    if setup_track == pb_track || pb_track.starts_with(&format!("{setup_track}-")) {
+        return Some(SetupMatchKind::TrackSpecific);
+    }
+    None
+}
+
+/// Returns setups linked to `(car_id, track_id)`, track-specific first, then generic.
+pub fn linked_setups<'a>(
+    setups: &'a [SetupEntry],
+    car_id: &str,
+    track_id: &str,
+    resolved_base_track: Option<&str>,
+) -> Vec<(&'a SetupEntry, SetupMatchKind)> {
+    let mut matched: Vec<(&'a SetupEntry, SetupMatchKind)> = setups
+        .iter()
+        .filter_map(|s| {
+            setup_match_kind(s, car_id, track_id, resolved_base_track).map(|kind| (s, kind))
+        })
+        .collect();
+    matched.sort_by(|(a, ak), (b, bk)| {
+        let a_gen = matches!(ak, SetupMatchKind::Generic);
+        let b_gen = matches!(bk, SetupMatchKind::Generic);
+        a_gen
+            .cmp(&b_gen)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    matched
 }
 
 fn unix_secs(t: SystemTime) -> u64 {
@@ -179,6 +582,19 @@ pub fn format_lap_ms(ms: u64) -> String {
         format!("{}:{:02}:{:02}.{:03}", mins / 60, mins % 60, secs, millis)
     } else {
         format!("{mins}:{secs:02}.{millis:03}")
+    }
+}
+
+/// Format a positive lap-time delta in milliseconds (`+0.842s` or `+1:12.482`).
+pub fn format_delta_ms(delta_ms: u64) -> String {
+    let total_secs = delta_ms / 1000;
+    let millis = delta_ms % 1000;
+    if total_secs < 60 {
+        format!("+{total_secs}.{millis:03}s")
+    } else {
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        format!("+{mins}:{secs:02}.{millis:03}")
     }
 }
 

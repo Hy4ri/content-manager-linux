@@ -41,7 +41,9 @@ use crate::nav::{InputDevice, NavAction, PadKind};
 use crate::online_view::{
     Installed, LaunchConfig, OnlineActivity, OnlineView, OpenBrowser, Source as OnlineSource,
 };
-use crate::replays_view::{ReplayLaunchConfig, ReplaysView, Source as ReplaysSource};
+use crate::replays_view::{
+    OpenSetupLink, ReplayLaunchConfig, ReplaysView, Source as ReplaysSource,
+};
 use crate::setups_view::SetupsView;
 use crate::text_input::TextInput;
 use crate::theme;
@@ -64,6 +66,7 @@ enum Page {
     Career,
     SpecialEvents,
     Replays,
+    PersonalBests,
     Results,
     Install,
     InstalledMods,
@@ -86,7 +89,7 @@ const TABS: [(&str, &[Page]); 9] = [
     ("Tracks", &[Page::Tracks]),
     ("Career", &[Page::Career]),
     ("Events", &[Page::SpecialEvents]),
-    ("Replays", &[Page::Replays, Page::Results]),
+    ("Replays", &[Page::Replays, Page::PersonalBests, Page::Results]),
     ("Mods", &[Page::Browser, Page::Install, Page::InstalledMods, Page::Apps]),
     ("Settings", &[Page::Game, Page::Csp, Page::Settings]),
 ];
@@ -136,6 +139,7 @@ fn page_label(page: Page) -> &'static str {
         Page::Career => "Career",
         Page::SpecialEvents => "Events",
         Page::Replays => "Replays",
+        Page::PersonalBests => "Personal Bests",
         Page::Results => "History",
     }
 }
@@ -144,6 +148,7 @@ fn page_label(page: Page) -> &'static str {
 fn replays_source(page: Page) -> Option<ReplaysSource> {
     match page {
         Page::Replays => Some(ReplaysSource::Saved),
+        Page::PersonalBests => Some(ReplaysSource::PersonalBests),
         Page::Results => Some(ReplaysSource::History),
         _ => None,
     }
@@ -3933,6 +3938,20 @@ impl CmApp {
                     this.switch_sub_tab(event.0, window, cx);
                 })
                 .detach();
+                cx.subscribe_in(&view, window, |this, _, event: &OpenSetupLink, window, cx| {
+                    this.goto_page(Page::Setups, window, cx);
+                    if let Some(setups) = &this.setups_view {
+                        setups.update(cx, |v, cx| {
+                            v.focus_combo(
+                                event.car_id.clone(),
+                                event.track_id.clone(),
+                                event.setup_path.clone(),
+                                cx,
+                            );
+                        });
+                    }
+                })
+                .detach();
                 view.update(cx, |v, cx| {
                     v.set_input_device(device, cx);
                     v.set_connected_pad(pad, cx);
@@ -5154,7 +5173,7 @@ impl CmApp {
                 }
                 None => hints.push(h(NavAction::Back, "Back")),
             },
-            Page::Replays | Page::Results => match &self.replays_view {
+            Page::Replays | Page::PersonalBests | Page::Results => match &self.replays_view {
                 Some(replays) => {
                     for (action, text) in replays.read(cx).hints() {
                         hints.push(h(action, text));
@@ -6274,6 +6293,19 @@ impl CmApp {
                 .is_some_and(|v| v.read(cx).is_text_focused(window, cx))
         {
             if key == "escape" {
+                window.focus(&self.root_focus, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+        if replays_source(self.page).is_some()
+            && self
+                .replays_view
+                .as_ref()
+                .is_some_and(|v| v.read(cx).input_focused(window, cx))
+        {
+            if matches!(key, "escape" | "down" | "enter") {
                 window.focus(&self.root_focus, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -10745,7 +10777,7 @@ impl Render for CmApp {
                         .child("Set your Assetto Corsa folder in Settings to play online.")
                         .into_any_element(),
                 },
-                Page::Replays | Page::Results => match &self.replays_view {
+                Page::Replays | Page::PersonalBests | Page::Results => match &self.replays_view {
                     Some(view) => div().size_full().child(view.clone()).into_any_element(),
                     None => div()
                         .p_4()
