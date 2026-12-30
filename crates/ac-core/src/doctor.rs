@@ -4,17 +4,22 @@
 //! `<ac_root>/content/fonts` into the prefix, and CSP installation extracts a
 //! user-selected `.zip` or `.7z` archive into `<ac_root>`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 
-use crate::{csp, launch, paths};
+use crate::{csp, csp_releases, launch, paths};
 
 /// Official CSP downloads page (for manual download; cm-rs does not redistribute CSP binaries).
-pub const CSP_PATCH_URL: &str = "https://acstuff.club/patch/";
+pub const CSP_PATCH_URL: &str = csp_releases::CSP_PATCH_URL;
+
+/// Maximum rollback snapshots retained per AC installation.
+const MAX_CSP_BACKUPS: usize = 3;
 
 /// Required Verdana font files that CSP expects under `C:\windows\Fonts`.
 const VERDANA_FONTS: &[&str] = &[
@@ -294,7 +299,10 @@ fn check_dwrite(has_dwrite: bool, version: Option<&str>, build: Option<u32>) -> 
             label: "CSP / dwrite.dll",
             status: CheckStatus::Warn,
             detail: "CSP not installed".into(),
-            fix_hint: Some("Optional: click \"Install / update CSP…\" to install a downloaded CSP archive.".into()),
+            fix_hint: Some(
+                "Optional: fetch CSP versions below to install online, or install from a local archive."
+                    .into(),
+            ),
         },
     }
 }
@@ -493,10 +501,221 @@ pub fn install_bundled_fonts(ac_root: &Path) -> Result<usize> {
     Ok(copied)
 }
 
-/// Safely extracts a user-selected CSP archive (`.zip` or `.7z`) into `ac_root`.
-/// Handles archives with `dwrite.dll`/`extension/` at the root or inside a single
-/// top-level folder, and rejects path traversal entries.
+/// Metadata describing one CSP rollback snapshot stored on disk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CspBackup {
+    pub id: String,
+    pub created_at: u64,
+    pub ac_root: PathBuf,
+    pub previous_version: Option<String>,
+    pub previous_build: Option<u32>,
+    pub previous_had_dwrite: bool,
+    pub installed_version: Option<String>,
+    pub installed_build: Option<u32>,
+    pub source: String,
+    pub backed_up_files: Vec<String>,
+    pub added_files: Vec<String>,
+    pub previous_managed_files: Option<Vec<String>>,
+    pub size_bytes: u64,
+}
+
+impl CspBackup {
+    /// Human-readable label of what this snapshot restores to.
+    pub fn restore_label(&self) -> String {
+        match (&self.previous_version, self.previous_build, self.previous_had_dwrite) {
+            (Some(v), Some(b), _) => format!("CSP {v} (b{b})"),
+            (Some(v), None, _) => format!("CSP {v}"),
+            (None, _, true) => "Previous CSP (unversioned dwrite.dll)".into(),
+            (None, _, false) => "No CSP (clean uninstall)".into(),
+        }
+    }
+}
+
+/// Summary returned after installing CSP (online or from a local archive).
+#[derive(Debug, Clone)]
+pub struct CspInstallOutcome {
+    pub files_copied: usize,
+    pub files_removed: usize,
+    pub installed_version: Option<String>,
+    pub installed_build: Option<u32>,
+    pub backup_id: String,
+    pub from_cache: bool,
+}
+
+/// Summary returned after rolling back CSP to a previous snapshot.
+#[derive(Debug, Clone)]
+pub struct CspRollbackOutcome {
+    pub restored_version: Option<String>,
+    pub restored_build: Option<u32>,
+    pub files_restored: usize,
+    pub files_removed: usize,
+    pub snapshots_applied: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CspInstallState {
+    ac_root: PathBuf,
+    version: Option<String>,
+    build: Option<u32>,
+    managed_files: Vec<String>,
+}
+
+fn csp_backups_dir() -> Result<PathBuf> {
+    let base = dirs::data_local_dir()
+        .or_else(dirs::cache_dir)
+        .context("cannot resolve local data directory for CSP backups")?;
+    Ok(base.join("cm-rs").join("csp-backups"))
+}
+
+fn canonical_root(ac_root: &Path) -> PathBuf {
+    fs::canonicalize(ac_root).unwrap_or_else(|_| ac_root.to_path_buf())
+}
+
+fn root_hash_hex(ac_root: &Path) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in ac_root.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn install_state_path(backups_dir: &Path, canon_root: &Path) -> PathBuf {
+    backups_dir.join(format!("state-{}.json", root_hash_hex(canon_root)))
+}
+
+fn load_install_state(backups_dir: &Path, canon_root: &Path) -> Option<CspInstallState> {
+    let text = fs::read_to_string(install_state_path(backups_dir, canon_root)).ok()?;
+    let state: CspInstallState = serde_json::from_str(&text).ok()?;
+    (canonical_root(&state.ac_root) == canon_root).then_some(state)
+}
+
+fn save_install_state(backups_dir: &Path, canon_root: &Path, state: Option<&CspInstallState>) -> Result<()> {
+    let path = install_state_path(backups_dir, canon_root);
+    match state {
+        Some(s) => {
+            fs::create_dir_all(backups_dir)?;
+            let json = serde_json::to_string_pretty(s)?;
+            let tmp = path.with_extension("json.tmp");
+            fs::write(&tmp, json)?;
+            fs::rename(&tmp, &path)?;
+        }
+        None => {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    Ok(())
+}
+
+/// Lists all available CSP rollback snapshots for `ac_root`, newest first.
+pub fn list_csp_backups(ac_root: &Path) -> Vec<CspBackup> {
+    let Ok(dir) = csp_backups_dir() else {
+        return Vec::new();
+    };
+    list_csp_backups_in(&dir, ac_root)
+}
+
+fn list_csp_backups_in(backups_dir: &Path, ac_root: &Path) -> Vec<CspBackup> {
+    let Ok(entries) = fs::read_dir(backups_dir) else {
+        return Vec::new();
+    };
+    let canon = canonical_root(ac_root);
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".tmp") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(path.join("meta.json")) else {
+            continue;
+        };
+        let Ok(meta) = serde_json::from_str::<CspBackup>(&text) else {
+            continue;
+        };
+        if canonical_root(&meta.ac_root) == canon {
+            out.push(meta);
+        }
+    }
+    out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+    out
+}
+
+/// Removes all stored CSP rollback snapshots for `ac_root` and returns `(count, bytes_freed)`.
+pub fn clear_csp_backups(ac_root: &Path) -> Result<(usize, u64)> {
+    let dir = csp_backups_dir()?;
+    clear_csp_backups_in(&dir, ac_root)
+}
+
+fn clear_csp_backups_in(backups_dir: &Path, ac_root: &Path) -> Result<(usize, u64)> {
+    let backups = list_csp_backups_in(backups_dir, ac_root);
+    let mut count = 0usize;
+    let mut freed = 0u64;
+    for b in backups {
+        let snap_dir = backups_dir.join(&b.id);
+        if snap_dir.is_dir() {
+            fs::remove_dir_all(&snap_dir)
+                .with_context(|| format!("removing backup {}", snap_dir.display()))?;
+            count += 1;
+            freed = freed.saturating_add(b.size_bytes);
+        }
+    }
+    Ok((count, freed))
+}
+
+/// Safely extracts a user-selected CSP archive (`.zip` or `.7z`) into `ac_root`,
+/// automatically creating a rollback snapshot first.
 pub fn install_csp_archive(archive: &Path, ac_root: &Path) -> Result<usize> {
+    let source = archive
+        .file_name()
+        .map(|n| format!("archive:{}", n.to_string_lossy()))
+        .unwrap_or_else(|| "archive".into());
+    let outcome = install_csp_archive_with_backup(archive, ac_root, &source)?;
+    Ok(outcome.files_copied)
+}
+
+/// Downloads (or reuses cached) official CSP release `version` and installs it into
+/// `ac_root` with an automatic rollback snapshot.
+pub fn install_csp_online<F>(
+    version: &str,
+    expected_size: Option<u64>,
+    ac_root: &Path,
+    on_progress: F,
+) -> Result<CspInstallOutcome>
+where
+    F: FnMut(csp_releases::DownloadProgress),
+{
+    if !ac_root.is_dir() {
+        bail!("Assetto Corsa folder not found: {}", ac_root.display());
+    }
+    let (archive, from_cache) =
+        csp_releases::download_release(version, expected_size, on_progress)?;
+    let mut outcome =
+        install_csp_archive_with_backup(&archive, ac_root, &format!("online:{version}"))?;
+    outcome.from_cache = from_cache;
+    Ok(outcome)
+}
+
+/// Extracts a CSP archive (`.zip` or `.7z`), snapshots overwritten/managed files for
+/// clean rollback, installs the new payload, and removes obsolete CSP-managed files.
+pub fn install_csp_archive_with_backup(
+    archive: &Path,
+    ac_root: &Path,
+    source: &str,
+) -> Result<CspInstallOutcome> {
+    let backups_dir = csp_backups_dir()?;
+    install_csp_archive_with_backup_in(archive, ac_root, source, &backups_dir)
+}
+
+fn install_csp_archive_with_backup_in(
+    archive: &Path,
+    ac_root: &Path,
+    source: &str,
+    backups_dir: &Path,
+) -> Result<CspInstallOutcome> {
     if !ac_root.is_dir() {
         bail!("Assetto Corsa folder not found: {}", ac_root.display());
     }
@@ -514,8 +733,304 @@ pub fn install_csp_archive(archive: &Path, ac_root: &Path) -> Result<usize> {
 
     let payload_root = find_csp_payload_root(tmp.path())
         .context("archive does not look like a CSP release (expected dwrite.dll and extension/)")?;
-    let count = copy_tree(&payload_root, ac_root)?;
-    Ok(count)
+    let incoming_version = csp::installed_version(&payload_root);
+    let incoming_build = csp::installed_build(&payload_root);
+
+    let mut new_files = Vec::new();
+    collect_rel_files(&payload_root, &payload_root, &mut new_files)?;
+    new_files.sort();
+    let new_set: HashSet<&str> = new_files.iter().map(String::as_str).collect();
+
+    let canon = canonical_root(ac_root);
+    fs::create_dir_all(backups_dir)
+        .with_context(|| format!("creating {}", backups_dir.display()))?;
+
+    let prev_version = csp::installed_version(&canon);
+    let prev_build = csp::installed_build(&canon);
+    let prev_had_dwrite = canon.join("dwrite.dll").is_file();
+    let prev_state = load_install_state(backups_dir, &canon);
+    let prev_managed_files = prev_state.as_ref().map(|s| s.managed_files.clone());
+
+    let mut to_backup_set = BTreeSet::new();
+    let mut added_files = Vec::new();
+    for rel in &new_files {
+        let dst = canon.join(rel);
+        if dst.is_file() {
+            to_backup_set.insert(rel.clone());
+        } else {
+            added_files.push(rel.clone());
+        }
+    }
+
+    let mut obsolete_files = Vec::new();
+    if let Some(prev_files) = &prev_managed_files {
+        for rel in prev_files {
+            if sanitize_rel_path(rel).ok().flatten().is_none() {
+                continue;
+            }
+            let existing = canon.join(rel);
+            if existing.is_file() {
+                to_backup_set.insert(rel.clone());
+                if !new_set.contains(rel.as_str()) {
+                    obsolete_files.push(rel.clone());
+                }
+            }
+        }
+    }
+
+    let backed_up_files: Vec<String> = to_backup_set.into_iter().collect();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let now_secs = (now_ms / 1000) as u64;
+    let prev_tag = prev_version
+        .as_deref()
+        .unwrap_or(if prev_had_dwrite { "custom" } else { "none" })
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+        .collect::<String>();
+    let backup_id = format!("{now_ms:016}-{prev_tag}");
+
+    let staging_dir = backups_dir.join(format!("{backup_id}.tmp"));
+    let final_dir = backups_dir.join(&backup_id);
+    if staging_dir.exists() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    let stage_res = (|| -> Result<CspBackup> {
+        let files_root = staging_dir.join("files");
+        fs::create_dir_all(&files_root)?;
+        let mut size_bytes = 0u64;
+        for rel in &backed_up_files {
+            let src = canon.join(rel);
+            let dst = files_root.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let copied = fs::copy(&src, &dst)
+                .with_context(|| format!("backing up {} before CSP install", src.display()))?;
+            size_bytes = size_bytes.saturating_add(copied);
+        }
+        let meta = CspBackup {
+            id: backup_id.clone(),
+            created_at: now_secs,
+            ac_root: canon.clone(),
+            previous_version: prev_version.clone(),
+            previous_build: prev_build,
+            previous_had_dwrite: prev_had_dwrite,
+            installed_version: incoming_version.clone(),
+            installed_build: incoming_build,
+            source: source.to_owned(),
+            backed_up_files: backed_up_files.clone(),
+            added_files: added_files.clone(),
+            previous_managed_files: prev_managed_files.clone(),
+            size_bytes,
+        };
+        let meta_json = serde_json::to_string_pretty(&meta)?;
+        fs::write(staging_dir.join("meta.json"), meta_json)?;
+        fs::rename(&staging_dir, &final_dir)?;
+        Ok(meta)
+    })();
+
+    let backup_meta = match stage_res {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(e);
+        }
+    };
+
+    let apply_res = (|| -> Result<(usize, usize)> {
+        let files_copied = copy_tree(&payload_root, &canon)?;
+        let mut files_removed = 0usize;
+        for rel in &obsolete_files {
+            let path = canon.join(rel);
+            if path.is_file() {
+                fs::remove_file(&path)
+                    .with_context(|| format!("removing obsolete CSP file {}", path.display()))?;
+                prune_empty_parents(path.parent(), &canon);
+                files_removed += 1;
+            }
+        }
+        Ok((files_copied, files_removed))
+    })();
+
+    let (files_copied, files_removed) = match apply_res {
+        Ok(counts) => counts,
+        Err(e) => {
+            // Best-effort automatic recovery from the snapshot we just created.
+            let _ = apply_single_snapshot(&canon, &final_dir, &backup_meta);
+            let _ = fs::remove_dir_all(&final_dir);
+            return Err(e);
+        }
+    };
+
+    let new_state = CspInstallState {
+        ac_root: canon.clone(),
+        version: incoming_version.clone(),
+        build: incoming_build,
+        managed_files: new_files,
+    };
+    save_install_state(backups_dir, &canon, Some(&new_state))?;
+    prune_old_backups(backups_dir, &canon, MAX_CSP_BACKUPS);
+
+    Ok(CspInstallOutcome {
+        files_copied,
+        files_removed,
+        installed_version: incoming_version,
+        installed_build: incoming_build,
+        backup_id,
+        from_cache: false,
+    })
+}
+
+/// Rolls `ac_root` back to the state captured by `snapshot_id`.
+///
+/// When rolling back past newer snapshots, each intermediate snapshot is applied in
+/// reverse chronological order so every added file is removed and every overwritten
+/// file returns to its exact prior bytes without touching user files.
+pub fn rollback_csp(ac_root: &Path, snapshot_id: &str) -> Result<CspRollbackOutcome> {
+    let backups_dir = csp_backups_dir()?;
+    rollback_csp_in(ac_root, snapshot_id, &backups_dir)
+}
+
+fn rollback_csp_in(
+    ac_root: &Path,
+    snapshot_id: &str,
+    backups_dir: &Path,
+) -> Result<CspRollbackOutcome> {
+    if !ac_root.is_dir() {
+        bail!("Assetto Corsa folder not found: {}", ac_root.display());
+    }
+    let canon = canonical_root(ac_root);
+    let backups = list_csp_backups_in(backups_dir, &canon);
+    let Some(target_idx) = backups.iter().position(|b| b.id == snapshot_id) else {
+        bail!("rollback snapshot {snapshot_id:?} not found");
+    };
+    let chain = &backups[..=target_idx];
+
+    // Pre-validate every snapshot in the chain before mutating AC files.
+    for snap in chain {
+        let snap_dir = backups_dir.join(&snap.id);
+        let files_root = snap_dir.join("files");
+        for rel in &snap.backed_up_files {
+            if sanitize_rel_path(rel)?.is_none() {
+                bail!("invalid path in backup {}: {rel:?}", snap.id);
+            }
+            if !files_root.join(rel).is_file() {
+                bail!("backup {} is missing stored file {rel}", snap.id);
+            }
+        }
+        for rel in &snap.added_files {
+            if sanitize_rel_path(rel)?.is_none() {
+                bail!("invalid path in backup {}: {rel:?}", snap.id);
+            }
+        }
+    }
+
+    let mut total_restored = 0usize;
+    let mut total_removed = 0usize;
+    for snap in chain {
+        let snap_dir = backups_dir.join(&snap.id);
+        let (restored, removed) = apply_single_snapshot(&canon, &snap_dir, snap)?;
+        total_restored += restored;
+        total_removed += removed;
+    }
+
+    let target = &chain[chain.len() - 1];
+    let restored_state = target.previous_managed_files.as_ref().map(|files| CspInstallState {
+        ac_root: canon.clone(),
+        version: target.previous_version.clone(),
+        build: target.previous_build,
+        managed_files: files.clone(),
+    });
+    save_install_state(backups_dir, &canon, restored_state.as_ref())?;
+
+    for snap in chain {
+        let _ = fs::remove_dir_all(backups_dir.join(&snap.id));
+    }
+
+    Ok(CspRollbackOutcome {
+        restored_version: csp::installed_version(&canon),
+        restored_build: csp::installed_build(&canon),
+        files_restored: total_restored,
+        files_removed: total_removed,
+        snapshots_applied: chain.len(),
+    })
+}
+
+fn apply_single_snapshot(
+    canon_root: &Path,
+    snap_dir: &Path,
+    snap: &CspBackup,
+) -> Result<(usize, usize)> {
+    let files_root = snap_dir.join("files");
+    let mut restored = 0usize;
+    for rel in &snap.backed_up_files {
+        let src = files_root.join(rel);
+        let dst = canon_root.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&src, &dst)
+            .with_context(|| format!("restoring {} to {}", src.display(), dst.display()))?;
+        restored += 1;
+    }
+
+    let mut removed = 0usize;
+    for rel in &snap.added_files {
+        let target = canon_root.join(rel);
+        if target.is_file() {
+            fs::remove_file(&target)
+                .with_context(|| format!("removing {} during rollback", target.display()))?;
+            prune_empty_parents(target.parent(), canon_root);
+            removed += 1;
+        }
+    }
+    Ok((restored, removed))
+}
+
+fn prune_old_backups(backups_dir: &Path, canon_root: &Path, keep: usize) {
+    let backups = list_csp_backups_in(backups_dir, canon_root);
+    for old in backups.into_iter().skip(keep) {
+        let _ = fs::remove_dir_all(backups_dir.join(&old.id));
+    }
+}
+
+fn collect_rel_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
+    for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_dir() {
+            collect_rel_files(root, &path, out)?;
+        } else if meta.file_type().is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .with_context(|| format!("stripping prefix {}", root.display()))?;
+            let normalized = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            if !normalized.is_empty() {
+                out.push(normalized);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prune_empty_parents(mut dir: Option<&Path>, stop_at: &Path) {
+    while let Some(cur) = dir {
+        if cur == stop_at || !cur.starts_with(stop_at) {
+            break;
+        }
+        match fs::remove_dir(cur) {
+            Ok(()) => dir = cur.parent(),
+            Err(_) => break,
+        }
+    }
 }
 
 fn find_csp_payload_root(dir: &Path) -> Option<PathBuf> {
@@ -640,4 +1155,174 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<usize> {
         }
     }
     Ok(copied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use zip::write::SimpleFileOptions;
+
+    fn make_csp_zip(
+        dir: &Path,
+        name: &str,
+        version: &str,
+        build: u32,
+        extra: &[(&str, &[u8])],
+    ) -> PathBuf {
+        let path = dir.join(name);
+        let file = File::create(&path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+
+        let dwrite = format!("dwrite-bytes-{version}-{build}");
+        zw.start_file("dwrite.dll", opts).unwrap();
+        zw.write_all(dwrite.as_bytes()).unwrap();
+
+        let manifest = format!(
+            "[VERSION]\nSHADERS_PATCH={version}\nSHADERS_PATCH_BUILD={build}\n"
+        );
+        zw.start_file("extension/config/data_manifest.ini", opts)
+            .unwrap();
+        zw.write_all(manifest.as_bytes()).unwrap();
+
+        for (rel, bytes) in extra {
+            zw.start_file(*rel, opts).unwrap();
+            zw.write_all(bytes).unwrap();
+        }
+        zw.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn install_upgrade_and_multi_step_rollback_preserves_user_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ac_root = tmp.path().join("ac");
+        let backups_dir = tmp.path().join("backups");
+        fs::create_dir_all(&ac_root).unwrap();
+
+        // Pre-existing user script inside extension/ must survive installs and rollbacks.
+        let user_script = ac_root.join("extension/lua/joypad-assist/my_mod/assist.lua");
+        fs::create_dir_all(user_script.parent().unwrap()).unwrap();
+        fs::write(&user_script, b"-- keep me").unwrap();
+
+        let zip_v1 = make_csp_zip(
+            tmp.path(),
+            "v1.zip",
+            "0.1.75",
+            1750,
+            &[("extension/config/v1_only.ini", b"v1")],
+        );
+        let zip_v2 = make_csp_zip(
+            tmp.path(),
+            "v2.zip",
+            "0.1.76",
+            1760,
+            &[("extension/config/v2_only.ini", b"v2")],
+        );
+
+        // 1. Clean install v1.
+        let out1 =
+            install_csp_archive_with_backup_in(&zip_v1, &ac_root, "online:0.1.75", &backups_dir)
+                .unwrap();
+        assert_eq!(out1.installed_version.as_deref(), Some("0.1.75"));
+        assert_eq!(out1.installed_build, Some(1750));
+        assert_eq!(out1.files_removed, 0);
+        assert!(ac_root.join("extension/config/v1_only.ini").is_file());
+
+        // Ensure distinct millisecond timestamp for second backup id.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        // 2. Upgrade to v2: obsolete v1_only.ini is removed, v2_only.ini added, user script untouched.
+        let out2 =
+            install_csp_archive_with_backup_in(&zip_v2, &ac_root, "online:0.1.76", &backups_dir)
+                .unwrap();
+        assert_eq!(out2.installed_version.as_deref(), Some("0.1.76"));
+        assert_eq!(out2.files_removed, 1);
+        assert!(!ac_root.join("extension/config/v1_only.ini").exists());
+        assert!(ac_root.join("extension/config/v2_only.ini").is_file());
+        assert_eq!(fs::read(&user_script).unwrap(), b"-- keep me");
+
+        let backups = list_csp_backups_in(&backups_dir, &ac_root);
+        assert_eq!(backups.len(), 2);
+        assert_eq!(backups[0].restore_label(), "CSP 0.1.75 (b1750)");
+        assert_eq!(backups[1].restore_label(), "No CSP (clean uninstall)");
+
+        // 3. 1-step rollback back to v1.
+        let rb1 = rollback_csp_in(&ac_root, &backups[0].id, &backups_dir).unwrap();
+        assert_eq!(rb1.snapshots_applied, 1);
+        assert_eq!(rb1.restored_version.as_deref(), Some("0.1.75"));
+        assert_eq!(rb1.restored_build, Some(1750));
+        assert!(ac_root.join("extension/config/v1_only.ini").is_file());
+        assert!(!ac_root.join("extension/config/v2_only.ini").exists());
+        assert_eq!(
+            fs::read_to_string(ac_root.join("dwrite.dll")).unwrap(),
+            "dwrite-bytes-0.1.75-1750"
+        );
+        assert_eq!(fs::read(&user_script).unwrap(), b"-- keep me");
+
+        // 4. Re-upgrade to v2, then jump-rollback 2 steps straight to clean uninstall.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        install_csp_archive_with_backup_in(&zip_v2, &ac_root, "online:0.1.76", &backups_dir)
+            .unwrap();
+        let backups2 = list_csp_backups_in(&backups_dir, &ac_root);
+        assert_eq!(backups2.len(), 2);
+        let rb2 = rollback_csp_in(&ac_root, &backups2[1].id, &backups_dir).unwrap();
+        assert_eq!(rb2.snapshots_applied, 2);
+        assert_eq!(rb2.restored_version, None);
+        assert!(!ac_root.join("dwrite.dll").exists());
+        assert!(!ac_root.join("extension/config/v1_only.ini").exists());
+        assert!(!ac_root.join("extension/config/v2_only.ini").exists());
+        assert_eq!(fs::read(&user_script).unwrap(), b"-- keep me");
+        assert!(list_csp_backups_in(&backups_dir, &ac_root).is_empty());
+    }
+
+    #[test]
+    fn backup_pruning_caps_at_max_and_clear_removes_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ac_root = tmp.path().join("ac");
+        let backups_dir = tmp.path().join("backups");
+        fs::create_dir_all(&ac_root).unwrap();
+
+        for idx in 1..=5u32 {
+            let zip = make_csp_zip(
+                tmp.path(),
+                &format!("v{idx}.zip"),
+                &format!("0.2.{idx}"),
+                2000 + idx,
+                &[],
+            );
+            install_csp_archive_with_backup_in(&zip, &ac_root, "test", &backups_dir).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let backups = list_csp_backups_in(&backups_dir, &ac_root);
+        assert_eq!(backups.len(), MAX_CSP_BACKUPS);
+        assert_eq!(backups[0].previous_version.as_deref(), Some("0.2.4"));
+
+        let (removed, freed) = clear_csp_backups_in(&backups_dir, &ac_root).unwrap();
+        assert_eq!(removed, MAX_CSP_BACKUPS);
+        assert!(freed > 0);
+        assert!(list_csp_backups_in(&backups_dir, &ac_root).is_empty());
+    }
+
+    #[test]
+    fn archive_with_path_traversal_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ac_root = tmp.path().join("ac");
+        let backups_dir = tmp.path().join("backups");
+        fs::create_dir_all(&ac_root).unwrap();
+
+        let bad_zip = make_csp_zip(
+            tmp.path(),
+            "evil.zip",
+            "0.2.11",
+            3465,
+            &[("../escaped.txt", b"nope")],
+        );
+        let err = install_csp_archive_with_backup_in(&bad_zip, &ac_root, "test", &backups_dir)
+            .unwrap_err();
+        assert!(err.to_string().contains("unsafe path"));
+        assert!(!tmp.path().join("escaped.txt").exists());
+    }
 }
