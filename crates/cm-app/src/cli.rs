@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ac_core::{acd, apps, content, install, online, paths};
+use ac_core::{acd, apps, content, csp_releases, doctor, install, online, paths};
 
 const USAGE: &str = "\
 usage: cm-rs [command]
@@ -14,6 +14,11 @@ With no command, opens the GUI.
   list cars|tracks|events|apps [ac_root]   list installed content or apps
   apps enable|disable <id> [ac_root]       toggle a Python or Lua app
   check [cars|tracks] [ac_root]            detect missing items in cars/tracks
+  csp list                                 fetch official CSP release manifest
+  csp info <version>                       show CSP build number and changelog
+  csp install <version> [ac_root]          download/install CSP with rollback backup
+  csp backups [ac_root]                    list CSP rollback snapshots
+  csp rollback [snapshot_id] [ac_root]     roll back CSP to a previous snapshot
   install <mod.zip|7z|rar|ini> [ac_root] [--car <car_id>]
                                     install cars, tracks, skins, PP filters, apps, weather, or sounds
   online list [count]               busiest lobby servers with ping
@@ -326,6 +331,106 @@ fn run_inner(args: &[String]) -> anyhow::Result<()> {
                 eprintln!("warning: couldn't update mod manifest: {e:#}");
             }
             println!("wrote {n} files");
+        }
+        ["csp", "list"] => {
+            let manifest = csp_releases::fetch_manifest()?;
+            println!(
+                "{} CSP releases (recommended: {}, latest: {})",
+                manifest.releases.len(),
+                manifest.recommended_version.as_deref().unwrap_or("-"),
+                manifest.latest_version.as_deref().unwrap_or("-"),
+            );
+            for rel in &manifest.releases {
+                let mut flags = Vec::new();
+                if rel.is_recommended {
+                    flags.push("recommended");
+                }
+                if rel.is_latest {
+                    flags.push("latest");
+                }
+                if !rel.is_recommended {
+                    flags.push(rel.tag.label());
+                }
+                if rel.is_cached() {
+                    flags.push("cached");
+                }
+                println!(
+                    "  v{:<10} {:>10}  [{}]",
+                    rel.version,
+                    rel.size_text,
+                    flags.join(", ")
+                );
+            }
+        }
+        ["csp", "info", version] => {
+            let info = csp_releases::fetch_release_info(version)?;
+            println!(
+                "CSP v{} (build: {}, size: {})",
+                info.version,
+                info.build.map(|b| b.to_string()).unwrap_or_else(|| "unknown".into()),
+                info.size_text.as_deref().unwrap_or("unknown"),
+            );
+            for line in &info.changelog {
+                println!("  {line}");
+            }
+        }
+        ["csp", "install", version, rest @ ..] => {
+            let r = root(rest.first())?;
+            let outcome = doctor::install_csp_online(version, None, &r, |_| {})?;
+            let ver = outcome.installed_version.as_deref().unwrap_or(version);
+            println!(
+                "installed CSP {ver}{} ({} files copied, {} old removed, backup {})",
+                if outcome.from_cache { " (cached)" } else { "" },
+                outcome.files_copied,
+                outcome.files_removed,
+                outcome.backup_id,
+            );
+        }
+        ["csp", "backups", rest @ ..] => {
+            let r = root(rest.first())?;
+            let backups = doctor::list_csp_backups(&r);
+            if backups.is_empty() {
+                println!("no CSP rollback snapshots for {}", r.display());
+            } else {
+                for b in backups {
+                    println!(
+                        "{}  restore={}  backed_up={}  added={}  bytes={}",
+                        b.id,
+                        b.restore_label(),
+                        b.backed_up_files.len(),
+                        b.added_files.len(),
+                        b.size_bytes,
+                    );
+                }
+            }
+        }
+        ["csp", "rollback", rest @ ..] => {
+            let (snap_arg, ac_arg): (Option<&str>, Option<&str>) = match rest {
+                [] => (None, None),
+                [a] if Path::new(a).is_dir() => (None, Some(*a)),
+                [id] => (Some(*id), None),
+                [id, dir] => (Some(*id), Some(*dir)),
+                _ => anyhow::bail!("usage: cm-rs csp rollback [snapshot_id] [ac_root]"),
+            };
+            let r = root(ac_arg.as_ref())?;
+            let id = match snap_arg {
+                Some(id) => id.to_owned(),
+                None => doctor::list_csp_backups(&r)
+                    .into_iter()
+                    .next()
+                    .map(|b| b.id)
+                    .ok_or_else(|| anyhow::anyhow!("no CSP rollback snapshots available"))?,
+            };
+            let outcome = doctor::rollback_csp(&r, &id)?;
+            let target = match (&outcome.restored_version, outcome.restored_build) {
+                (Some(v), Some(b)) => format!("CSP {v} (b{b})"),
+                (Some(v), None) => format!("CSP {v}"),
+                (None, _) => "no CSP".into(),
+            };
+            println!(
+                "rolled back to {target} ({} restored, {} removed, {} snapshot(s) applied)",
+                outcome.files_restored, outcome.files_removed, outcome.snapshots_applied,
+            );
         }
         ["online", "list", rest @ ..] => online_list(rest.first().map(|n| n.parse()).transpose()?.unwrap_or(30))?,
         ["online", "info", address] => online_info(address)?,

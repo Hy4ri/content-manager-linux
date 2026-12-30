@@ -1,20 +1,23 @@
 //! The main window: Quick Drive, Cars, Tracks, Install and Settings pages.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ac_core::content::{self, Car, TrackEntry, Weather};
 use ac_core::csp::{self, WeatherFxInfo};
+use ac_core::csp_releases::{self, CspManifest, CspReleaseInfo, ReleaseTag};
 use ac_core::game_cfg::{self, GameConfig, Kind, Setting, Tab};
 use ac_core::health::{HealthReport, Severity};
 use ac_core::presets::{self, Preset};
 use ac_core::race::{self, Conditions, DriftStart, Mode, Opponent, QuickDrive};
 use ac_core::settings::{PickerView, Settings};
-use ac_core::doctor::{self, CheckStatus, DoctorReport};
+use ac_core::doctor::{self, CheckStatus, CspBackup, DoctorReport};
 use ac_core::{acd, install, launch, mods, paths, update};
 use gpui::{
     App, Bounds, BoxShadow, ClickEvent, ClipboardItem, Context, Div, Entity, ExternalPaths,
@@ -509,6 +512,66 @@ struct InstallState {
     items: Vec<install::Item>,
 }
 
+enum CspActivity {
+    Downloading {
+        version: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Message(String),
+}
+
+struct CspProgressShared {
+    downloaded: AtomicU64,
+    total: AtomicU64,
+    stage: AtomicU8,
+    done: AtomicBool,
+}
+
+impl CspProgressShared {
+    fn new(expected_size: Option<u64>) -> Self {
+        Self {
+            downloaded: AtomicU64::new(0),
+            total: AtomicU64::new(expected_size.unwrap_or(0)),
+            stage: AtomicU8::new(0),
+            done: AtomicBool::new(false),
+        }
+    }
+}
+
+fn fmt_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0} KB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn fmt_relative_age(unix_secs: u64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let delta = now.saturating_sub(unix_secs);
+    if delta < 60 {
+        "just now".into()
+    } else if delta < 3600 {
+        format!("{}m ago", delta / 60)
+    } else if delta < 86_400 {
+        format!("{}h ago", delta / 3600)
+    } else {
+        format!("{}d ago", delta / 86_400)
+    }
+}
+
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../packaging/icons/cm-rs-64.png");
 const SUPPORT_URL: &str = "https://ko-fi.com/m_5_7";
 
@@ -641,6 +704,20 @@ pub struct CmApp {
     clear_download_confirm: Option<PathBuf>,
     doctor_report: Option<DoctorReport>,
     doctor_busy: bool,
+    csp_installed: Option<(String, Option<u32>)>,
+    csp_manifest: Option<CspManifest>,
+    csp_cached_versions: HashSet<String>,
+    csp_manifest_busy: bool,
+    csp_manifest_error: Option<String>,
+    csp_show_all_releases: bool,
+    csp_info_cache: HashMap<String, CspReleaseInfo>,
+    csp_info_loading: Option<String>,
+    csp_expanded_info: Option<String>,
+    csp_backups: Vec<CspBackup>,
+    csp_rollback_confirm: Option<String>,
+    csp_clear_backups_confirm: bool,
+    csp_activity: Option<CspActivity>,
+    csp_progress_task: Option<gpui::Task<()>>,
 
     game_cfg: Option<GameConfig>,
     game_error: Option<String>,
@@ -999,6 +1076,20 @@ impl CmApp {
             clear_download_confirm: None,
             doctor_report: None,
             doctor_busy: false,
+            csp_installed: None,
+            csp_manifest: csp_releases::load_cached_manifest(),
+            csp_cached_versions: HashSet::new(),
+            csp_manifest_busy: false,
+            csp_manifest_error: None,
+            csp_show_all_releases: false,
+            csp_info_cache: HashMap::new(),
+            csp_info_loading: None,
+            csp_expanded_info: None,
+            csp_backups: Vec::new(),
+            csp_rollback_confirm: None,
+            csp_clear_backups_confirm: false,
+            csp_activity: None,
+            csp_progress_task: None,
             game_cfg: None,
             game_error: None,
             game_tab: Tab::Video,
@@ -1021,6 +1112,7 @@ impl CmApp {
             this.reload(cx);
         }
         this.refresh_download_usage(cx);
+        this.refresh_doctor_state(cx);
         this.check_for_update(cx);
         this
     }
@@ -1883,10 +1975,14 @@ impl CmApp {
             self.online = None;
             self.replays_view = None;
             self.setups_view = None;
+            self.doctor_report = None;
+            self.csp_rollback_confirm = None;
+            self.csp_clear_backups_confirm = false;
         }
         self.set_status("Settings saved.", false, cx);
         if changed {
             self.reload(cx);
+            self.refresh_doctor_state(cx);
         }
     }
 
@@ -1985,6 +2081,36 @@ impl CmApp {
         self.refresh_download_usage(cx);
     }
 
+    fn refresh_doctor_state(&mut self, cx: &mut Context<Self>) {
+        if self.csp_manifest.is_none() {
+            self.csp_manifest = csp_releases::load_cached_manifest();
+        }
+        let root = self.ac_root.clone();
+        cx.spawn(async move |this, cx| {
+            let (installed, backups, cached) = cx
+                .background_executor()
+                .spawn(async move {
+                    let cached = csp_releases::list_cached_versions();
+                    let Some(root) = root else {
+                        return (None, Vec::new(), cached);
+                    };
+                    let installed = csp::installed_version(&root)
+                        .map(|v| (v, csp::installed_build(&root)));
+                    let backups = doctor::list_csp_backups(&root);
+                    (installed, backups, cached)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.csp_installed = installed;
+                this.csp_backups = backups;
+                this.csp_cached_versions = cached;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn run_doctor(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.start_doctor_check(cx);
     }
@@ -1998,18 +2124,386 @@ impl CmApp {
             return;
         }
         self.doctor_busy = true;
+        self.csp_activity = Some(CspActivity::Message("Running Proton & CSP checks…".into()));
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let report = cx
+            let (report, backups) = cx
                 .background_executor()
-                .spawn(async move { doctor::run(&root) })
+                .spawn(async move {
+                    let report = doctor::run(&root);
+                    let backups = doctor::list_csp_backups(&root);
+                    (report, backups)
+                })
                 .await;
             this.update(cx, |this, cx| {
                 this.doctor_busy = false;
+                this.csp_activity = None;
                 let summary = report.summary();
                 let is_err = report.counts().2 > 0;
+                this.csp_installed = report
+                    .csp_version
+                    .clone()
+                    .map(|v| (v, report.csp_build));
                 this.doctor_report = Some(report);
+                this.csp_backups = backups;
                 this.set_status(format!("Doctor: {summary}"), is_err, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn fetch_csp_manifest(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.csp_manifest_busy {
+            return;
+        }
+        self.csp_manifest_busy = true;
+        self.csp_manifest_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let manifest = csp_releases::fetch_manifest()?;
+                    let cached = csp_releases::list_cached_versions();
+                    Ok::<_, anyhow::Error>((manifest, cached))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.csp_manifest_busy = false;
+                match res {
+                    Ok((manifest, cached)) => {
+                        let count = manifest.releases.len();
+                        let rec = manifest
+                            .recommended_version
+                            .as_deref()
+                            .map(|v| format!("recommended v{v}"))
+                            .unwrap_or_default();
+                        let lat = manifest
+                            .latest_version
+                            .as_deref()
+                            .map(|v| format!("latest v{v}"))
+                            .unwrap_or_default();
+                        let summary = match (rec.is_empty(), lat.is_empty()) {
+                            (false, false) => format!(" ({rec}, {lat})"),
+                            (false, true) => format!(" ({rec})"),
+                            (true, false) => format!(" ({lat})"),
+                            (true, true) => String::new(),
+                        };
+                        this.csp_manifest = Some(manifest);
+                        this.csp_cached_versions = cached;
+                        this.csp_manifest_error = None;
+                        this.set_status(
+                            format!("Fetched {count} official CSP releases{summary}."),
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        this.csp_manifest_error = Some(msg.clone());
+                        this.set_status(format!("CSP manifest fetch failed: {msg}"), true, cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn toggle_csp_release_notes(&mut self, version: String, cx: &mut Context<Self>) {
+        if self.csp_expanded_info.as_deref() == Some(version.as_str()) {
+            self.csp_expanded_info = None;
+            cx.notify();
+            return;
+        }
+        self.csp_expanded_info = Some(version.clone());
+        if self.csp_info_cache.contains_key(&version) {
+            cx.notify();
+            return;
+        }
+        self.csp_info_loading = Some(version.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let ver_bg = version.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { csp_releases::fetch_release_info(&ver_bg) })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.csp_info_loading.as_deref() == Some(version.as_str()) {
+                    this.csp_info_loading = None;
+                }
+                match res {
+                    Ok(info) => {
+                        this.csp_info_cache.insert(version, info);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        this.set_status(
+                            format!("Couldn't load notes for CSP v{version}: {e:#}"),
+                            true,
+                            cx,
+                        );
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn install_csp_version(
+        &mut self,
+        version: String,
+        expected_size: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.ac_root.clone() else {
+            self.set_status("Set your Assetto Corsa folder first.", true, cx);
+            return;
+        };
+        if self.doctor_busy || self.busy {
+            return;
+        }
+        self.doctor_busy = true;
+        self.csp_rollback_confirm = None;
+        self.csp_clear_backups_confirm = false;
+        self.csp_activity = Some(CspActivity::Downloading {
+            version: version.clone(),
+            downloaded: 0,
+            total: expected_size,
+        });
+        self.set_status(format!("Preparing CSP v{version}…"), false, cx);
+
+        let progress = Arc::new(CspProgressShared::new(expected_size));
+        let progress_poll = progress.clone();
+        let ver_poll = version.clone();
+        self.csp_progress_task = Some(cx.spawn(async move |this, cx| {
+            let mut last_dl = u64::MAX;
+            let mut last_stage = u8::MAX;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                if progress_poll.done.load(Ordering::Relaxed) {
+                    break;
+                }
+                let stage = progress_poll.stage.load(Ordering::Relaxed);
+                let dl = progress_poll.downloaded.load(Ordering::Relaxed);
+                let total_raw = progress_poll.total.load(Ordering::Relaxed);
+                let total = (total_raw > 0).then_some(total_raw);
+                if dl == last_dl && stage == last_stage {
+                    continue;
+                }
+                last_dl = dl;
+                last_stage = stage;
+                let activity = match stage {
+                    0 => CspActivity::Downloading {
+                        version: ver_poll.clone(),
+                        downloaded: dl,
+                        total,
+                    },
+                    1 => CspActivity::Message(format!(
+                        "Backing up current CSP and installing v{ver_poll}…"
+                    )),
+                    _ => CspActivity::Message(format!(
+                        "Verifying CSP v{ver_poll} installation…"
+                    )),
+                };
+                if this
+                    .update(cx, |this, cx| {
+                        this.csp_activity = Some(activity);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+
+        let progress_bg = progress.clone();
+        let ver_bg = version.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let (archive, from_cache) = csp_releases::download_release(
+                        &ver_bg,
+                        expected_size,
+                        |p| {
+                            progress_bg.downloaded.store(p.downloaded, Ordering::Relaxed);
+                            if let Some(t) = p.total {
+                                progress_bg.total.store(t, Ordering::Relaxed);
+                            }
+                        },
+                    )?;
+                    progress_bg.stage.store(1, Ordering::Relaxed);
+                    let mut outcome = doctor::install_csp_archive_with_backup(
+                        &archive,
+                        &root,
+                        &format!("online:{ver_bg}"),
+                    )?;
+                    outcome.from_cache = from_cache;
+                    progress_bg.stage.store(2, Ordering::Relaxed);
+                    let report = doctor::run(&root);
+                    let backups = doctor::list_csp_backups(&root);
+                    let cached = csp_releases::list_cached_versions();
+                    Ok::<_, anyhow::Error>((outcome, report, backups, cached))
+                })
+                .await;
+            progress.done.store(true, Ordering::Relaxed);
+            this.update(cx, |this, cx| {
+                this.csp_progress_task = None;
+                this.doctor_busy = false;
+                this.csp_activity = None;
+                match res {
+                    Ok((outcome, report, backups, cached)) => {
+                        let ver = outcome
+                            .installed_version
+                            .as_deref()
+                            .or(report.csp_version.as_deref())
+                            .map(|v| match outcome.installed_build.or(report.csp_build) {
+                                Some(b) => format!("CSP {v} (b{b})"),
+                                None => format!("CSP {v}"),
+                            })
+                            .unwrap_or_else(|| format!("CSP {version}"));
+                        this.csp_installed = report
+                            .csp_version
+                            .clone()
+                            .map(|v| (v, report.csp_build));
+                        this.doctor_report = Some(report);
+                        this.csp_backups = backups;
+                        this.csp_cached_versions = cached;
+                        this.csp_view = None;
+                        let cache_note = if outcome.from_cache { " from cache" } else { "" };
+                        let removed_note = if outcome.files_removed > 0 {
+                            format!(", {} old removed", outcome.files_removed)
+                        } else {
+                            String::new()
+                        };
+                        this.set_status(
+                            format!(
+                                "Installed {ver}{cache_note} ({} files{removed_note}, rollback backup saved).",
+                                outcome.files_copied
+                            ),
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        this.set_status(
+                            format!("CSP v{version} install failed: {e:#}"),
+                            true,
+                            cx,
+                        );
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn rollback_csp_snapshot(&mut self, snapshot_id: String, cx: &mut Context<Self>) {
+        let Some(root) = self.ac_root.clone() else {
+            self.set_status("Set your Assetto Corsa folder first.", true, cx);
+            return;
+        };
+        if self.doctor_busy || self.busy {
+            return;
+        }
+        self.doctor_busy = true;
+        self.csp_rollback_confirm = None;
+        self.csp_clear_backups_confirm = false;
+        self.csp_activity = Some(CspActivity::Message("Rolling back CSP…".into()));
+        self.set_status("Rolling back CSP…", false, cx);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let outcome = doctor::rollback_csp(&root, &snapshot_id)?;
+                    let report = doctor::run(&root);
+                    let backups = doctor::list_csp_backups(&root);
+                    Ok::<_, anyhow::Error>((outcome, report, backups))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.doctor_busy = false;
+                this.csp_activity = None;
+                match res {
+                    Ok((outcome, report, backups)) => {
+                        let target = match (&outcome.restored_version, outcome.restored_build) {
+                            (Some(v), Some(b)) => format!("CSP {v} (b{b})"),
+                            (Some(v), None) => format!("CSP {v}"),
+                            (None, _) => "no CSP installed".into(),
+                        };
+                        this.csp_installed = report
+                            .csp_version
+                            .clone()
+                            .map(|v| (v, report.csp_build));
+                        this.doctor_report = Some(report);
+                        this.csp_backups = backups;
+                        this.csp_view = None;
+                        this.set_status(
+                            format!(
+                                "Rolled back to {target} ({} restored, {} removed).",
+                                outcome.files_restored, outcome.files_removed
+                            ),
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        this.set_status(format!("CSP rollback failed: {e:#}"), true, cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn clear_csp_backups(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.ac_root.clone() else {
+            return;
+        };
+        if self.doctor_busy || self.busy {
+            return;
+        }
+        self.doctor_busy = true;
+        self.csp_clear_backups_confirm = false;
+        self.csp_rollback_confirm = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let cleared = doctor::clear_csp_backups(&root)?;
+                    let backups = doctor::list_csp_backups(&root);
+                    Ok::<_, anyhow::Error>((cleared, backups))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.doctor_busy = false;
+                match res {
+                    Ok(((count, freed), backups)) => {
+                        this.csp_backups = backups;
+                        this.set_status(
+                            format!(
+                                "Removed {count} CSP rollback backup{} ({}).",
+                                if count == 1 { "" } else { "s" },
+                                fmt_bytes(freed)
+                            ),
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        this.set_status(format!("Couldn't clear CSP backups: {e:#}"), true, cx);
+                    }
+                }
             })
             .ok();
         })
@@ -2025,6 +2519,7 @@ impl CmApp {
             return;
         }
         self.doctor_busy = true;
+        self.csp_activity = Some(CspActivity::Message("Copying AC fonts into Proton prefix…".into()));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -2037,6 +2532,7 @@ impl CmApp {
                 .await;
             this.update(cx, |this, cx| {
                 this.doctor_busy = false;
+                this.csp_activity = None;
                 match res {
                     Ok((copied, report)) => {
                         this.doctor_report = Some(report);
@@ -2079,38 +2575,60 @@ impl CmApp {
             let Some(archive) = paths.into_iter().next() else {
                 return;
             };
+            let fname = archive
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
             this.update(cx, |this, cx| {
                 this.doctor_busy = true;
-                this.set_status(
-                    format!(
-                        "Installing CSP from {}…",
-                        archive.file_name().unwrap_or_default().to_string_lossy()
-                    ),
-                    false,
-                    cx,
-                );
+                this.csp_rollback_confirm = None;
+                this.csp_clear_backups_confirm = false;
+                this.csp_activity = Some(CspActivity::Message(format!(
+                    "Backing up current CSP and installing {fname}…"
+                )));
+                this.set_status(format!("Installing CSP from {fname}…"), false, cx);
             })
             .ok();
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let copied = doctor::install_csp_archive(&archive, &root)?;
+                    let source = format!("archive:{fname}");
+                    let outcome = doctor::install_csp_archive_with_backup(&archive, &root, &source)?;
                     let report = doctor::run(&root);
-                    Ok::<_, anyhow::Error>((copied, report))
+                    let backups = doctor::list_csp_backups(&root);
+                    Ok::<_, anyhow::Error>((outcome, report, backups))
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.doctor_busy = false;
+                this.csp_activity = None;
                 match res {
-                    Ok((copied, report)) => {
-                        let ver = report
-                            .csp_version
+                    Ok((outcome, report, backups)) => {
+                        let ver = outcome
+                            .installed_version
                             .as_deref()
-                            .map(|v| format!("CSP {v}"))
+                            .or(report.csp_version.as_deref())
+                            .map(|v| match outcome.installed_build.or(report.csp_build) {
+                                Some(b) => format!("CSP {v} (b{b})"),
+                                None => format!("CSP {v}"),
+                            })
                             .unwrap_or_else(|| "CSP".into());
+                        this.csp_installed = report
+                            .csp_version
+                            .clone()
+                            .map(|v| (v, report.csp_build));
                         this.doctor_report = Some(report);
+                        this.csp_backups = backups;
                         this.csp_view = None;
-                        this.set_status(format!("Installed {ver} ({copied} files)."), false, cx);
+                        this.set_status(
+                            format!(
+                                "Installed {ver} ({} files, rollback backup saved).",
+                                outcome.files_copied
+                            ),
+                            false,
+                            cx,
+                        );
                     }
                     Err(e) => this.set_status(format!("CSP install failed: {e:#}"), true, cx),
                 }
@@ -3829,7 +4347,10 @@ impl CmApp {
         }
         if page == Page::Settings {
             self.clear_download_confirm = None;
+            self.csp_rollback_confirm = None;
+            self.csp_clear_backups_confirm = false;
             self.refresh_download_usage(cx);
+            self.refresh_doctor_state(cx);
         }
         self.page = page;
         if page == Page::Game {
@@ -9290,12 +9811,23 @@ impl CmApp {
 
         let doctor_panel = {
             let can_run = self.ac_root.is_some() && !self.doctor_busy;
+            let can_mutate = can_run && !self.busy;
             let has_missing_fonts = self
                 .doctor_report
                 .as_ref()
                 .is_some_and(|r| !r.missing_ac_fonts.is_empty());
+            let installed_csp = self
+                .doctor_report
+                .as_ref()
+                .and_then(|r| r.csp_version.as_ref().map(|v| (v.clone(), r.csp_build)))
+                .or_else(|| self.csp_installed.clone());
+            let installed_badge = match &installed_csp {
+                Some((v, Some(b))) => (format!("CSP {v} (b{b})"), BadgeTone::Ok),
+                Some((v, None)) => (format!("CSP {v}"), BadgeTone::Ok),
+                None => ("No CSP".to_owned(), BadgeTone::Neutral),
+            };
             let (summary_text, summary_tone) = match &self.doctor_report {
-                _ if self.doctor_busy => ("Checking…".to_owned(), BadgeTone::Neutral),
+                _ if self.doctor_busy => ("Working…".to_owned(), BadgeTone::Neutral),
                 Some(r) => {
                     let (_, warn, fail) = r.counts();
                     let tone = if fail > 0 || warn > 0 {
@@ -9307,6 +9839,15 @@ impl CmApp {
                 }
                 None => ("Not checked yet".to_owned(), BadgeTone::Neutral),
             };
+            let fetch_label = if self.csp_manifest_busy {
+                "Fetching versions…"
+            } else if self.csp_manifest.is_some() {
+                "Refresh versions"
+            } else {
+                "Fetch CSP versions"
+            };
+            let inner_w = text_w - PANEL_INSET;
+
             let mut body = div()
                 .p_4()
                 .flex()
@@ -9314,11 +9855,11 @@ impl CmApp {
                 .gap_3()
                 .child(
                     div()
-                        .w(px(text_w - PANEL_INSET))
+                        .w(px(inner_w))
                         .text_xs()
                         .text_color(theme::muted())
                         .child(
-                            "Checks Steam, Proton prefix, fonts, dwrite.dll, and the dbghelp.dll proxy. Optional CSP install extracts a local .zip or .7z archive into your AC folder.",
+                            "Checks Steam, Proton prefix, fonts, dwrite.dll, and the dbghelp.dll proxy. Fetch official CSP releases from acstuff.club, install any version online or from a local archive, and roll back cleanly without touching user scripts.",
                         ),
                 )
                 .child(
@@ -9328,29 +9869,108 @@ impl CmApp {
                         .items_center()
                         .gap_2()
                         .child(
-                            button_icon("doctor-run", icons::WRENCH, if self.doctor_busy { "Checking…" } else { "Run check" })
-                                .when(can_run, |d| d.on_click(cx.listener(Self::run_doctor)))
-                                .when(!can_run, |d| d.opacity(0.5)),
+                            button_icon(
+                                "doctor-run",
+                                icons::WRENCH,
+                                if self.doctor_busy { "Working…" } else { "Run check" },
+                            )
+                            .when(can_run, |d| d.on_click(cx.listener(Self::run_doctor)))
+                            .when(!can_run, |d| d.opacity(0.5)),
+                        )
+                        .child(
+                            button_icon("doctor-fetch-csp", icons::REFRESH, fetch_label)
+                                .when(!self.csp_manifest_busy, |d| {
+                                    d.on_click(cx.listener(Self::fetch_csp_manifest))
+                                })
+                                .when(self.csp_manifest_busy, |d| d.opacity(0.5)),
                         )
                         .when(has_missing_fonts, |d| {
                             d.child(
                                 button("doctor-install-fonts", "Install AC fonts")
-                                    .when(can_run, |b| b.on_click(cx.listener(Self::install_doctor_fonts)))
+                                    .when(can_run, |b| {
+                                        b.on_click(cx.listener(Self::install_doctor_fonts))
+                                    })
                                     .when(!can_run, |b| b.opacity(0.5)),
                             )
                         })
                         .child(
-                            button_icon("doctor-install-csp", icons::UPLOAD, "Install / update CSP…")
-                                .when(can_run && !self.busy, |d| {
+                            button_icon("doctor-install-csp", icons::UPLOAD, "Local archive…")
+                                .when(can_mutate, |d| {
                                     d.on_click(cx.listener(Self::install_csp_from_archive))
                                 })
-                                .when(!can_run || self.busy, |d| d.opacity(0.5)),
+                                .when(!can_mutate, |d| d.opacity(0.5)),
                         )
                         .child(
-                            button("doctor-open-csp", "Get CSP")
+                            button_icon("doctor-open-csp", icons::EXTERNAL_LINK, "acstuff.club")
                                 .on_click(cx.listener(Self::open_csp_page)),
                         ),
                 );
+
+            // Live progress banner while downloading / installing / rolling back.
+            if let Some(activity) = &self.csp_activity {
+                let (msg, frac) = match activity {
+                    CspActivity::Downloading {
+                        version,
+                        downloaded,
+                        total,
+                    } => match total {
+                        Some(t) if *t > 0 => {
+                            let pct = ((*downloaded as f64 / *t as f64).clamp(0.0, 1.0) * 100.0)
+                                .round() as u32;
+                            (
+                                format!(
+                                    "Downloading CSP v{version}… {} / {} ({pct}%)",
+                                    fmt_bytes(*downloaded),
+                                    fmt_bytes(*t)
+                                ),
+                                Some((*downloaded as f32 / *t as f32).clamp(0.0, 1.0)),
+                            )
+                        }
+                        _ => (
+                            format!("Downloading CSP v{version}… {}", fmt_bytes(*downloaded)),
+                            None,
+                        ),
+                    },
+                    CspActivity::Message(m) => (m.clone(), None),
+                };
+                body = body.child(
+                    div()
+                        .p_3()
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(theme::input_bg())
+                        .border_1()
+                        .border_color(theme::border())
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(inner_w - 24.))
+                                .text_xs()
+                                .text_color(theme::text())
+                                .child(msg),
+                        )
+                        .when_some(frac, |d, f| {
+                            let bar_w = (inner_w - 24.).max(120.);
+                            d.child(
+                                div()
+                                    .w(px(bar_w))
+                                    .h(px(5.))
+                                    .rounded(px(3.))
+                                    .bg(theme::overlay())
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .w(px((bar_w * f).max(4.)))
+                                            .h_full()
+                                            .bg(theme::accent()),
+                                    ),
+                            )
+                        }),
+                );
+            }
+
+            // Proton & CSP health checks.
             if let Some(report) = &self.doctor_report {
                 let mut list = div()
                     .flex()
@@ -9370,7 +9990,13 @@ impl CmApp {
                             .flex()
                             .items_center()
                             .gap_2p5()
-                            .child(div().w(px(52.)).flex_shrink_0().flex().child(badge(badge_lbl, badge_tone)))
+                            .child(
+                                div()
+                                    .w(px(52.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .child(badge(badge_lbl, badge_tone)),
+                            )
                             .child(
                                 div()
                                     .w(px(190.))
@@ -9395,7 +10021,7 @@ impl CmApp {
                         row_el = row_el.child(
                             div()
                                 .pl(px(62.))
-                                .w(px(text_w - PANEL_INSET))
+                                .w(px(inner_w))
                                 .text_xs()
                                 .text_color(theme::faint())
                                 .child(hint_text.clone()),
@@ -9405,6 +10031,549 @@ impl CmApp {
                 }
                 body = body.child(list);
             }
+
+            // Online CSP Releases section.
+            if self.csp_manifest.is_some() || self.csp_manifest_error.is_some() {
+                let mut rel_section = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(theme::divider());
+
+                let rel_meta = match &self.csp_manifest {
+                    Some(m) => format!(
+                        "{} releases · updated {}",
+                        m.releases.len(),
+                        fmt_relative_age(m.fetched_at)
+                    ),
+                    None => "Offline or fetch failed".to_owned(),
+                };
+                rel_section = rel_section.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::muted())
+                                        .child("ONLINE CSP RELEASES"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::faint())
+                                        .child(rel_meta),
+                                ),
+                        )
+                        .when_some(self.csp_manifest.as_ref().filter(|m| m.releases.len() > 6), |d, m| {
+                            let toggle_lbl = if self.csp_show_all_releases {
+                                "Show recent".to_owned()
+                            } else {
+                                format!("Show all ({})", m.releases.len())
+                            };
+                            d.child(
+                                button("doctor-toggle-all-csp", toggle_lbl).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.csp_show_all_releases = !this.csp_show_all_releases;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        }),
+                );
+
+                if let Some(err) = &self.csp_manifest_error {
+                    rel_section = rel_section.child(
+                        div()
+                            .p_2p5()
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(theme::error_soft())
+                            .border_1()
+                            .border_color(theme::error_border())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px((inner_w - 130.).max(180.)))
+                                    .text_xs()
+                                    .text_color(theme::error())
+                                    .child(format!("Couldn't fetch CSP manifest: {err}")),
+                            )
+                            .child(
+                                button("doctor-retry-manifest", "Retry")
+                                    .when(!self.csp_manifest_busy, |d| {
+                                        d.on_click(cx.listener(Self::fetch_csp_manifest))
+                                    }),
+                            ),
+                    );
+                }
+
+                if let Some(manifest) = &self.csp_manifest {
+                    let visible_limit = if self.csp_show_all_releases {
+                        manifest.releases.len()
+                    } else {
+                        6
+                    };
+                    let mut rows_box = div().flex().flex_col();
+                    for (idx, rel) in manifest.releases.iter().take(visible_limit).enumerate() {
+                        let is_installed = installed_csp
+                            .as_ref()
+                            .is_some_and(|(v, _)| v == &rel.version);
+                        let is_cached = self.csp_cached_versions.contains(&rel.version);
+                        let tag_tone = match rel.tag {
+                            ReleaseTag::Recommended | ReleaseTag::Tested => BadgeTone::Ok,
+                            ReleaseTag::Buggy | ReleaseTag::NotRecommended => BadgeTone::Warn,
+                            _ => BadgeTone::Neutral,
+                        };
+                        let ver_for_notes = rel.version.clone();
+                        let ver_for_install = rel.version.clone();
+                        let expected_size = rel.size_bytes;
+                        let is_expanded =
+                            self.csp_expanded_info.as_deref() == Some(rel.version.as_str());
+                        let is_loading_notes =
+                            self.csp_info_loading.as_deref() == Some(rel.version.as_str());
+
+                        let mut badges_row = div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .w(px(74.))
+                                    .flex_shrink_0()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text())
+                                    .child(format!("v{}", rel.version)),
+                            )
+                            .when(is_installed, |d| d.child(badge("Installed", BadgeTone::Ok)))
+                            .when(rel.is_recommended, |d| {
+                                d.child(badge("Recommended", BadgeTone::Ok))
+                            })
+                            .when(rel.is_latest && !rel.is_recommended, |d| {
+                                d.child(badge("Latest", BadgeTone::Accent))
+                            })
+                            .when(!rel.is_recommended, |d| {
+                                d.child(badge(rel.tag.label().to_owned(), tag_tone))
+                            })
+                            .when(is_cached, |d| d.child(badge("Cached", BadgeTone::Neutral)));
+
+                        if !rel.size_text.is_empty() {
+                            badges_row = badges_row.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::faint())
+                                    .child(rel.size_text.clone()),
+                            );
+                        }
+
+                        let install_lbl = if is_installed {
+                            "Reinstall"
+                        } else if is_cached {
+                            "Install"
+                        } else {
+                            "Download & install"
+                        };
+
+                        let mut row_wrap = div()
+                            .py_2()
+                            .when(idx > 0, |d| d.border_t_1().border_color(theme::divider()))
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(div().flex_1().min_w_0().child(badges_row))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .flex_shrink_0()
+                                            .child(
+                                                button(
+                                                    SharedString::from(format!(
+                                                        "csp-notes-{}",
+                                                        rel.version
+                                                    )),
+                                                    if is_expanded { "Hide notes" } else { "Notes" },
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_csp_release_notes(
+                                                        ver_for_notes.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                            .child(
+                                                button_icon(
+                                                    SharedString::from(format!(
+                                                        "csp-install-{}",
+                                                        rel.version
+                                                    )),
+                                                    icons::DOWNLOAD,
+                                                    install_lbl,
+                                                )
+                                                .when(can_mutate, |d| {
+                                                    d.on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.install_csp_version(
+                                                            ver_for_install.clone(),
+                                                            expected_size,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                })
+                                                .when(!can_mutate, |d| d.opacity(0.5)),
+                                            ),
+                                    ),
+                            );
+
+                        if is_expanded {
+                            let notes_w = (inner_w - 24.).max(200.);
+                            let mut notes_box = div()
+                                .p_3()
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::input_bg())
+                                .border_1()
+                                .border_color(theme::border())
+                                .flex()
+                                .flex_col()
+                                .gap_1();
+                            if is_loading_notes {
+                                notes_box = notes_box.child(
+                                    div()
+                                        .w(px(notes_w))
+                                        .text_xs()
+                                        .text_color(theme::muted())
+                                        .child("Loading release notes…"),
+                                );
+                            } else if let Some(info) = self.csp_info_cache.get(&rel.version) {
+                                if let Some(build) = info.build {
+                                    notes_box = notes_box.child(
+                                        div()
+                                            .w(px(notes_w))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text())
+                                            .child(format!("Build {build}")),
+                                    );
+                                }
+                                if info.changelog.is_empty() {
+                                    notes_box = notes_box.child(
+                                        div()
+                                            .w(px(notes_w))
+                                            .text_xs()
+                                            .text_color(theme::faint())
+                                            .child("No changelog entries listed for this build."),
+                                    );
+                                } else {
+                                    const MAX_NOTES: usize = 10;
+                                    for line in info.changelog.iter().take(MAX_NOTES) {
+                                        notes_box = notes_box.child(
+                                            div()
+                                                .w(px(notes_w))
+                                                .text_xs()
+                                                .text_color(theme::muted())
+                                                .child(line.clone()),
+                                        );
+                                    }
+                                    if info.changelog.len() > MAX_NOTES {
+                                        notes_box = notes_box.child(
+                                            div()
+                                                .w(px(notes_w))
+                                                .text_xs()
+                                                .text_color(theme::faint())
+                                                .child(format!(
+                                                    "… and {} more changes on acstuff.club/patch",
+                                                    info.changelog.len() - MAX_NOTES
+                                                )),
+                                        );
+                                    }
+                                }
+                            }
+                            row_wrap = row_wrap.child(notes_box);
+                        }
+
+                        rows_box = rows_box.child(row_wrap);
+                    }
+                    rel_section = rel_section.child(rows_box);
+                }
+
+                body = body.child(rel_section);
+            }
+
+            // Rollback snapshots section.
+            if !self.csp_backups.is_empty() {
+                let total_backup_bytes: u64 =
+                    self.csp_backups.iter().map(|b| b.size_bytes).sum();
+                let mut backups_section = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(theme::divider())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::muted())
+                                            .child("ROLLBACK SNAPSHOTS"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::faint())
+                                            .child(format!(
+                                                "{} snapshot{} · {}",
+                                                self.csp_backups.len(),
+                                                if self.csp_backups.len() == 1 { "" } else { "s" },
+                                                fmt_bytes(total_backup_bytes)
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                danger_button(
+                                    "doctor-clear-backups",
+                                    "Clear backups",
+                                    self.csp_clear_backups_confirm,
+                                )
+                                .when(can_mutate, |d| {
+                                    d.on_click(cx.listener(|this, _, _, cx| {
+                                        this.csp_rollback_confirm = None;
+                                        this.csp_clear_backups_confirm =
+                                            !this.csp_clear_backups_confirm;
+                                        cx.notify();
+                                    }))
+                                })
+                                .when(!can_mutate, |d| d.opacity(0.5)),
+                            ),
+                    );
+
+                if self.csp_clear_backups_confirm {
+                    backups_section = backups_section.child(
+                        div()
+                            .p_3()
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(theme::error_soft())
+                            .border_1()
+                            .border_color(theme::error_border())
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(inner_w - 24.))
+                                    .text_xs()
+                                    .text_color(theme::error())
+                                    .child(format!(
+                                        "Delete all {} CSP rollback snapshot{} ({})? Your currently installed CSP files will not be modified.",
+                                        self.csp_backups.len(),
+                                        if self.csp_backups.len() == 1 { "" } else { "s" },
+                                        fmt_bytes(total_backup_bytes)
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        danger_button(
+                                            "confirm-clear-csp-backups",
+                                            "Delete snapshots",
+                                            true,
+                                        )
+                                        .when(can_mutate, |d| {
+                                            d.on_click(cx.listener(|this, _, _, cx| {
+                                                this.clear_csp_backups(cx);
+                                            }))
+                                        }),
+                                    )
+                                    .child(button("cancel-clear-csp-backups", "Cancel").on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.csp_clear_backups_confirm = false;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    );
+                }
+
+                for (idx, snap) in self.csp_backups.iter().enumerate() {
+                    let snap_id = snap.id.clone();
+                    let snap_id_confirm = snap.id.clone();
+                    let confirming = self.csp_rollback_confirm.as_deref() == Some(snap.id.as_str());
+                    let before_ver = snap
+                        .installed_version
+                        .as_deref()
+                        .map(|v| format!("before v{v}"))
+                        .unwrap_or_else(|| "before CSP install".into());
+                    let detail = format!(
+                        "Saved {before_ver} · {} · {} · {} backed up, {} added",
+                        fmt_relative_age(snap.created_at),
+                        fmt_bytes(snap.size_bytes),
+                        snap.backed_up_files.len(),
+                        snap.added_files.len()
+                    );
+                    let steps_note = if idx > 0 {
+                        format!(" Applies {} snapshots in reverse order.", idx + 1)
+                    } else {
+                        String::new()
+                    };
+
+                    let mut snap_row = div()
+                        .py_2()
+                        .when(idx > 0, |d| d.border_t_1().border_color(theme::divider()))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::text())
+                                                .child(snap.restore_label()),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px((inner_w - 150.).max(220.)))
+                                                .text_xs()
+                                                .text_color(theme::muted())
+                                                .child(detail),
+                                        ),
+                                )
+                                .child(
+                                    button_icon(
+                                        SharedString::from(format!("csp-rollback-{}", snap.id)),
+                                        icons::ROTATE_CCW,
+                                        "Roll back",
+                                    )
+                                    .when(can_mutate, |d| {
+                                        d.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.csp_clear_backups_confirm = false;
+                                            if this.csp_rollback_confirm.as_deref()
+                                                == Some(snap_id.as_str())
+                                            {
+                                                this.csp_rollback_confirm = None;
+                                            } else {
+                                                this.csp_rollback_confirm = Some(snap_id.clone());
+                                            }
+                                            cx.notify();
+                                        }))
+                                    })
+                                    .when(!can_mutate, |d| d.opacity(0.5)),
+                                ),
+                        );
+
+                    if confirming {
+                        snap_row = snap_row.child(
+                            div()
+                                .p_3()
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::error_soft())
+                                .border_1()
+                                .border_color(theme::error_border())
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w(px(inner_w - 24.))
+                                        .text_xs()
+                                        .text_color(theme::error())
+                                        .child(format!(
+                                            "Roll back to {}? Restores backed-up CSP files and removes files added since this snapshot. Custom user scripts and mods in extension/ are preserved.{steps_note}",
+                                            snap.restore_label()
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            danger_button(
+                                                SharedString::from(format!(
+                                                    "confirm-csp-rollback-{}",
+                                                    snap.id
+                                                )),
+                                                "Confirm rollback",
+                                                true,
+                                            )
+                                            .when(can_mutate, |d| {
+                                                d.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.rollback_csp_snapshot(
+                                                        snap_id_confirm.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                            }),
+                                        )
+                                        .child(
+                                            button(
+                                                SharedString::from(format!(
+                                                    "cancel-csp-rollback-{}",
+                                                    snap.id
+                                                )),
+                                                "Cancel",
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.csp_rollback_confirm = None;
+                                                cx.notify();
+                                            })),
+                                        ),
+                                ),
+                        );
+                    }
+
+                    backups_section = backups_section.child(snap_row);
+                }
+
+                body = body.child(backups_section);
+            }
+
             group_card()
                 .child(
                     div()
@@ -9423,7 +10592,14 @@ impl CmApp {
                                 .text_color(theme::muted())
                                 .child("PROTON & CSP DOCTOR"),
                         )
-                        .child(badge(summary_text, summary_tone)),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(badge(installed_badge.0, installed_badge.1))
+                                .child(badge(summary_text, summary_tone)),
+                        ),
                 )
                 .child(body)
         };
