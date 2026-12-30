@@ -66,8 +66,11 @@ package() {
   install -dm755 "${pkgdir}/opt/cm-rs"
   cp -a "${srcdir}/squashfs-root/usr/lib/cm-rs/." "${pkgdir}/opt/cm-rs/"
 
-  # Use Arch system libxkbcommon rather than Ubuntu-bundled copies from the AppImage.
-  rm -f "${pkgdir}/opt/cm-rs/libxkbcommon.so.0" "${pkgdir}/opt/cm-rs/libxkbcommon-x11.so.0"
+  # Use Arch system libxkbcommon/libxcb-xkb rather than Ubuntu-bundled copies from the AppImage.
+  rm -f \
+    "${pkgdir}/opt/cm-rs/libxkbcommon.so.0" \
+    "${pkgdir}/opt/cm-rs/libxkbcommon-x11.so.0" \
+    "${pkgdir}/opt/cm-rs/libxcb-xkb.so.1"
   chmod 0755 "${pkgdir}/opt/cm-rs/cm-rs"
 
   install -dm755 "${pkgdir}/usr/bin"
