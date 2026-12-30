@@ -175,12 +175,19 @@ jobs:
 
       - name: Smoke-test AppImage and tarball
         run: |
+          set -euo pipefail
           TAG="${{ needs.prepare.outputs.tag }}"
           APPIMAGE="dist/cm-rs-${TAG}-x86_64.AppImage"
+
+          # Remove host xkbcommon-x11 and xcb-xkb so the smoke test proves the
+          # bundled copies + $ORIGIN RPATHs are genuinely self-contained.
+          sudo dpkg -r --force-depends libxkbcommon-x11-dev libxkbcommon-x11-0 libxcb-xkb1
+
           APPIMAGE_EXTRACT_AND_RUN=1 "./${APPIMAGE}" --help
 
           TARDIR="$(mktemp -d)"
           tar -xzf "dist/cm-rs-${TAG}-linux-x86_64.tar.gz" -C "$TARDIR"
+          ! ldd "${TARDIR}/cm-rs-${TAG}-linux-x86_64/cm-rs" | grep -q 'not found'
           "${TARDIR}/cm-rs-${TAG}-linux-x86_64/cm-rs" --help
           rm -rf "$TARDIR"
 

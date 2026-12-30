@@ -179,8 +179,8 @@
               runHook preInstall
               mkdir -p $out/libexec/cm-rs $out/bin
               cp -r . $out/libexec/cm-rs
-              # Use nixpkgs libxkbcommon rather than Ubuntu-bundled copies from the portable tarball.
-              rm -f $out/libexec/cm-rs/libxkbcommon.so.0 $out/libexec/cm-rs/libxkbcommon-x11.so.0
+              # Use nixpkgs libxkbcommon/libxcb-xkb rather than Ubuntu-bundled copies from the portable tarball.
+              rm -f $out/libexec/cm-rs/libxkbcommon.so.0 $out/libexec/cm-rs/libxkbcommon-x11.so.0 $out/libexec/cm-rs/libxcb-xkb.so.1
               for s in 48 64 128 256 512; do
                 install -Dm644 ${./packaging/icons}/cm-rs-$s.png \
                   $out/share/icons/hicolor/''${s}x''${s}/apps/cm-rs.png

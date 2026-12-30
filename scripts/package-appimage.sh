@@ -28,16 +28,23 @@ for f in libcef.so libEGL.so libGLESv2.so libvk_swiftshader.so vk_swiftshader_ic
 done
 cp -rL "$cef_dir/locales" "$libdir/locales"
 
-# Bundle libxkbcommon + libxkbcommon-x11 so minimal Wayland distros don't miss them.
-for lib in libxkbcommon.so.0 libxkbcommon-x11.so.0; do
+# Bundle libxkbcommon, libxkbcommon-x11, and its libxcb-xkb transitive dep so
+# minimal / Wayland-first distros (and AppImageHub's sandbox) don't miss them.
+bundled_libs=(libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1)
+for lib in "${bundled_libs[@]}"; do
   resolved="$(ldd "$bin_path" | awk -v l="$lib" '$1 == l && $3 != "" { print $3; exit }')"
-  if [ -n "$resolved" ] && [ -f "$resolved" ]; then
-    cp -L "$resolved" "$libdir/$lib"
+  if [ -z "$resolved" ] || [ ! -f "$resolved" ]; then
+    echo "error: required shared library not found via ldd: $lib" >&2
+    exit 1
   fi
+  cp -L "$resolved" "$libdir/$lib"
 done
 
 chmod -R u+w "$libdir"
 patchelf --set-rpath '$ORIGIN' "$libdir/cm-rs"
+for lib in "${bundled_libs[@]}"; do
+  patchelf --set-rpath '$ORIGIN' "$libdir/$lib"
+done
 
 # Desktop entry and icons
 cat > "$appdir/cm-rs.desktop" <<'EOF'
@@ -68,7 +75,7 @@ cat > "$appdir/AppRun" <<'EOF'
 set -euo pipefail
 HERE="$(dirname "$(readlink -f "$0")")"
 export CM_RS_CEF_PATH="$HERE/usr/lib/cm-rs"
-export LD_LIBRARY_PATH="$HERE/usr/lib/cm-rs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$HERE/usr/lib/cm-rs"
 exec "$HERE/usr/lib/cm-rs/cm-rs" "$@"
 EOF
 chmod 0755 "$appdir/AppRun"

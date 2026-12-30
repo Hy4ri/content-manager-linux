@@ -42,17 +42,24 @@ cp -rL "$cef/locales" "$stage/locales"
 chmod -R u+w "$stage"
 
 if [ "$use_nix" -eq 0 ]; then
-  # Bundle libxkbcommon + libxkbcommon-x11 so minimal Wayland/Ubuntu installs don't miss them.
-  for lib in libxkbcommon.so.0 libxkbcommon-x11.so.0; do
+  # Bundle libxkbcommon, libxkbcommon-x11, and its libxcb-xkb transitive dep so
+  # minimal Wayland/Ubuntu installs don't miss them.
+  bundled_libs=(libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1)
+  for lib in "${bundled_libs[@]}"; do
     resolved="$(ldd "$bin_path" | awk -v l="$lib" '$1 == l && $3 != "" { print $3; exit }')"
-    if [ -n "$resolved" ] && [ -f "$resolved" ]; then
-      cp -L "$resolved" "$stage/$lib"
+    if [ -z "$resolved" ] || [ ! -f "$resolved" ]; then
+      echo "error: required shared library not found via ldd: $lib" >&2
+      exit 1
     fi
+    cp -L "$resolved" "$stage/$lib"
   done
   chmod -R u+w "$stage"
   patchelf \
     --set-interpreter /lib64/ld-linux-x86-64.so.2 \
     --set-rpath '$ORIGIN' "$stage/cm-rs"
+  for lib in "${bundled_libs[@]}"; do
+    patchelf --set-rpath '$ORIGIN' "$stage/$lib"
+  done
 else
   # Drop every /nix/store reference; the consumer (flake or distro) supplies libs.
   nix shell nixpkgs#patchelf -c patchelf \
