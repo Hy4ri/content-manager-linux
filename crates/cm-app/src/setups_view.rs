@@ -144,6 +144,42 @@ impl SetupsView {
         }
     }
 
+    /// Focuses the setups manager on a specific `(car_id, track_id)` combo (e.g. from a PB row)
+    /// and selects `setup_path` when present.
+    pub fn focus_combo(
+        &mut self,
+        car_id: String,
+        track_id: String,
+        setup_path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.entries = setups::list_all(&self.root);
+        self.active_car = Some(car_id.clone());
+        self.active_track = Some(track_id.clone());
+        self.filter = FilterMode::CurrentCombo;
+        self.compare_with = None;
+        self.compare_rows.clear();
+        self.confirm_delete = None;
+        self.rename_open = false;
+        self.import_open = false;
+        self.search.update(cx, |i, cx| i.set_text("", cx));
+        self.import_car.update(cx, |i, cx| i.set_text(car_id, cx));
+        self.import_track.update(cx, |i, cx| i.set_text(track_id, cx));
+        self.refilter(cx);
+        if let Some(target) = setup_path
+            && let Some(pos) = self
+                .visible
+                .iter()
+                .position(|&ix| self.entries[ix].path == target)
+        {
+            self.selected = pos;
+        } else {
+            self.selected = 0;
+        }
+        self.load_selected_ini();
+        cx.notify();
+    }
+
     pub fn set_input_device(&mut self, device: InputDevice, cx: &mut Context<Self>) {
         if self.input_device != device {
             self.input_device = device;

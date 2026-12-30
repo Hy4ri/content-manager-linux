@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ac_core::{acd, apps, content, csp_releases, doctor, install, online, paths};
+use ac_core::{acd, apps, content, csp_releases, doctor, install, online, paths, results, setups};
 
 const USAGE: &str = "\
 usage: cm-rs [command]
@@ -11,7 +11,7 @@ With no command, opens the GUI.
 
   acd unpack <data.acd> [out_dir]   decrypt data.acd (default: <car>/data)
   acd pack <data_dir> [data.acd]    encrypt a data folder (default: <car>/data.acd)
-  list cars|tracks|events|apps [ac_root]   list installed content or apps
+  list cars|tracks|events|apps|pbs [ac_root]   list installed content, apps, or personal bests
   apps enable|disable <id> [ac_root]       toggle a Python or Lua app
   check [cars|tracks] [ac_root]            detect missing items in cars/tracks
   csp list                                 fetch official CSP release manifest
@@ -244,6 +244,71 @@ fn run_inner(args: &[String]) -> anyhow::Result<()> {
             }
             for error in &catalog.errors { eprintln!("{error}"); }
             anyhow::ensure!(catalog.errors.is_empty(), "Catalog contains unreadable events");
+        }
+        ["list", "pbs", rest @ ..] => {
+            let r = root(rest.first()).ok();
+            let store = results::ResultsStore::load().unwrap_or_default();
+            let merged = results::load_merged_personal_bests(&store, r.as_deref());
+            if let Some(err) = &merged.ini_error {
+                eprintln!("warning: couldn't read personalbest.ini: {err}");
+            }
+            let all_setups = r.as_deref().map(setups::list_all).unwrap_or_default();
+            let tracks = r
+                .as_deref()
+                .map(|root| content::track_entries(&content::scan_tracks(root)))
+                .unwrap_or_default();
+            println!(
+                "{} personal best(s) across {} track(s) ({} from personalbest.ini, {} from history)",
+                merged.entries.len(),
+                merged.track_records.len(),
+                merged.ini_count,
+                merged.history_count
+            );
+            let mut last_track = String::new();
+            let mut rank = 0usize;
+            for pb in &merged.entries {
+                let tk = results::normalize_track_key(&pb.track);
+                if tk != last_track {
+                    last_track = tk;
+                    rank = 1;
+                } else {
+                    rank += 1;
+                }
+                let delta = merged
+                    .delta_to_track_best(&pb.track, pb.best_lap_ms)
+                    .map(|d| if d == 0 { "BEST".to_owned() } else { results::format_delta_ms(d) })
+                    .unwrap_or_else(|| "-".into());
+                let base_track = tracks
+                    .iter()
+                    .find(|t| {
+                        let tid = t.track_id.to_ascii_lowercase();
+                        match &t.layout.layout_id {
+                            Some(lid) => {
+                                let lid_low = lid.to_ascii_lowercase();
+                                let k = results::normalize_track_key(&pb.track);
+                                k == format!("{tid}-{lid_low}") || k == format!("{tid}_{lid_low}")
+                            }
+                            None => results::normalize_track_key(&pb.track) == tid,
+                        }
+                    })
+                    .map(|t| t.track_id.as_str());
+                let setup_count = results::linked_setups(&all_setups, &pb.car, &pb.track, base_track).len();
+                let origin = match pb.origin {
+                    results::PbOrigin::PersonalBestIni => "ac",
+                    results::PbOrigin::ResultsHistory => "cm",
+                    results::PbOrigin::Both => "ac+cm",
+                };
+                println!(
+                    "#{:<2} {:<34} {:<30} {:>10} {:>10} {:<6} {} setup(s)",
+                    rank,
+                    pb.track,
+                    pb.car,
+                    results::format_lap_ms(pb.best_lap_ms),
+                    delta,
+                    origin,
+                    setup_count,
+                );
+            }
         }
         ["list", "apps", rest @ ..] => {
             let r = root(rest.first())?;
